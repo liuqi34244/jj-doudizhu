@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>JJ风欢乐竞技斗地主 · 好友联机版</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <!-- 全屏特效层 -->
+  <canvas id="vfx-canvas"></canvas>
+  <div id="vfx-dom-layer"></div>
+
+  <!-- 顶部轻提示 Toast -->
+  <div id="toast-container"></div>
+
+  <!-- ==================== 1. 游戏大厅视图 ==================== -->
+  <section id="lobby-view" class="view active">
+    <div class="lobby-backdrop-glow"></div>
+    <div class="lobby-container">
+      <header class="lobby-header">
+        <div class="brand-emblem">🃏</div>
+        <div>
+          <h1 class="brand-title">欢乐竞技斗地主</h1>
+          <p class="brand-subtitle">免注册极速开房 · 复制链接一键约局 · 真人三人经典场</p>
+        </div>
+      </header>
+
+      <!-- 受邀链接提示横幅（当 URL 带有 ?room=XXXXXX 时自动高亮展示） -->
+      <div id="invite-banner" class="invite-banner hidden">
+        <div class="invite-banner-left">
+          <span class="invite-icon">💌</span>
+          <div>
+            <div class="invite-title">好友邀你上桌对决！</div>
+            <div class="invite-desc">目标房间号：<strong id="invite-room-code">------</strong>，确认下方昵称即可立即入座</div>
+          </div>
+        </div>
+        <button id="btn-accept-invite" class="btn-gold btn-lg">立即加入牌桌</button>
+      </div>
+
+      <div class="lobby-grid">
+        <!-- 左侧：个人形象与快速开房 -->
+        <div class="glass-card profile-card">
+          <h2 class="card-section-title">👤 你的牌桌形象</h2>
+
+          <div class="profile-preview">
+            <div id="selected-avatar-preview" class="big-avatar">😎</div>
+            <div class="nickname-field">
+              <label for="nickname-input">玩家昵称</label>
+              <input id="nickname-input" type="text" maxlength="14" placeholder="输入你的响亮昵称..." />
+            </div>
+          </div>
+
+          <div class="avatar-picker-label">选择头像</div>
+          <div id="avatar-grid" class="avatar-grid"></div>
+
+          <div class="lobby-actions">
+            <button id="btn-create-room" class="btn-gold btn-xl">
+              <span class="btn-icon">✨</span> 免注册一键开房
+            </button>
+
+            <div class="join-code-row">
+              <input id="join-code-input" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位房间号" />
+              <button id="btn-join-code" class="btn-blue">加入房间</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：大厅在线牌桌列表 -->
+        <div class="glass-card rooms-card">
+          <div class="rooms-card-header">
+            <h2 class="card-section-title">🏮 在线好友牌桌</h2>
+            <button id="btn-refresh-rooms" class="btn-ghost-sm">🔄 刷新</button>
+          </div>
+          <div id="lobby-rooms-list" class="rooms-list">
+            <div class="empty-rooms">暂无公开牌桌，点击左侧「免注册一键开房」创建第一桌吧！</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 2. 牌桌对局视图 ==================== -->
+  <section id="game-view" class="view">
+    <!-- 牌桌顶部状态栏 -->
+    <header class="table-topbar">
+      <div class="topbar-left">
+        <button id="btn-leave-room" class="top-pill-btn danger-hover" title="离开房间">🚪 退出</button>
+        <div class="room-badge">
+          <span class="room-label">房号</span>
+          <strong id="hud-room-id">------</strong>
+          <button id="btn-copy-link-top" class="copy-mini-btn">🔗 复制邀请链接</button>
+        </div>
+      </div>
+
+      <!-- 顶部中央：三张底牌 + 底分与实时倍数 -->
+      <div class="topbar-center">
+        <div class="bottom-cards-box">
+          <span class="box-caption">底牌</span>
+          <div id="hud-bottom-cards" class="mini-cards-slot">
+            <div class="mini-card back"></div>
+            <div class="mini-card back"></div>
+            <div class="mini-card back"></div>
+          </div>
+        </div>
+        <div class="score-mult-box">
+          <div class="metric-item">
+            <span class="metric-label">底分</span>
+            <strong id="hud-base-score">100</strong>
+          </div>
+          <div class="metric-divider"></div>
+          <div class="metric-item">
+            <span class="metric-label">倍数</span>
+            <strong id="hud-multiplier" class="mult-value">×1</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-toggle-hosted" class="top-pill-btn hidden">🤖 托管</button>
+        <button id="btn-toggle-bgm" class="top-pill-btn active">🎵 音乐</button>
+        <button id="btn-toggle-sfx" class="top-pill-btn active">🔊 语音音效</button>
+      </div>
+    </header>
+
+    <!-- 拟真绿绒竞技桌面主体 -->
+    <main class="poker-arena">
+      <div class="arena-felt-ring">
+        <div class="arena-watermark">欢乐竞技斗地主 · 经典三人场</div>
+      </div>
+
+      <!-- 左侧玩家（上家） -->
+      <div id="seat-left" class="seat-panel seat-left">
+        <div class="player-card-frame" data-pos="left">
+          <div class="role-hat hidden">🎩 地主</div>
+          <div class="avatar-circle" title="点击头像扔互动道具">❔</div>
+          <div class="player-meta">
+            <div class="player-name">等待加入...</div>
+            <div class="player-coins">🪙 --</div>
+          </div>
+          <div class="player-tags"></div>
+        </div>
+        <!-- 剩余牌背计数与报单警报灯 -->
+        <div class="remain-counter hidden">
+          <div class="card-back-icon"><span class="remain-num">17</span></div>
+          <div class="siren-lamp hidden" title="报单/报双警报">🚨</div>
+        </div>
+        <!-- 社交语音/表情气泡 -->
+        <div class="speech-bubble hidden"></div>
+        <div class="big-emoji-pop hidden"></div>
+      </div>
+
+      <!-- 右侧玩家（下家） -->
+      <div id="seat-right" class="seat-panel seat-right">
+        <div class="player-card-frame" data-pos="right">
+          <div class="role-hat hidden">🎩 地主</div>
+          <div class="avatar-circle" title="点击头像扔互动道具">❔</div>
+          <div class="player-meta">
+            <div class="player-name">等待加入...</div>
+            <div class="player-coins">🪙 --</div>
+          </div>
+          <div class="player-tags"></div>
+        </div>
+        <div class="remain-counter hidden">
+          <div class="card-back-icon"><span class="remain-num">17</span></div>
+          <div class="siren-lamp hidden" title="报单/报双警报">🚨</div>
+        </div>
+        <div class="speech-bubble hidden"></div>
+        <div class="big-emoji-pop hidden"></div>
+      </div>
+
+      <!-- 桌面出牌与状态展示区（左、右、下） -->
+      <div id="play-zone-left" class="play-zone zone-left"></div>
+      <div id="play-zone-right" class="play-zone zone-right"></div>
+      <div id="play-zone-bottom" class="play-zone zone-bottom"></div>
+
+      <!-- 中央回合倒计时闹钟 -->
+      <div id="turn-clock" class="turn-clock hidden">
+        <span class="clock-arrow"></span>
+        <span id="turn-clock-num" class="clock-num">20</span>
+      </div>
+
+      <!-- 开局前等待好友与准备面板 -->
+      <div id="waiting-panel" class="waiting-panel">
+        <div class="waiting-title">等待好友入座开局 (<span id="waiting-count">1</span>/3)</div>
+        <div class="waiting-room-code">房间号：<strong id="waiting-code-text">------</strong></div>
+        <p class="waiting-tip">将下方专属链接发给微信/QQ好友，点开即可直接进入本桌！</p>
+        <div class="waiting-buttons">
+          <button id="btn-copy-invite-main" class="btn-blue btn-lg">📋 复制专属邀请链接</button>
+          <button id="btn-ready-toggle" class="btn-gold btn-lg">✋ 准备开局</button>
+        </div>
+      </div>
+
+      <!-- 点击对手头像弹出的互动道具菜单 -->
+      <div id="prop-popover" class="prop-popover hidden">
+        <div class="prop-popover-title">向 <strong id="prop-target-name">牌友</strong> 扔道具</div>
+        <div class="prop-items">
+          <button class="prop-btn" data-prop="tomato"><span>🍅</span>烂番茄</button>
+          <button class="prop-btn" data-prop="flower"><span>🌹</span>送鲜花</button>
+          <button class="prop-btn" data-prop="beer"><span>🍺</span>敬啤酒</button>
+          <button class="prop-btn" data-prop="firecracker"><span>🧨</span>放鞭炮</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- 底部：本人操作区、手牌区与个人头像信息 -->
+    <footer class="my-footer-area">
+      <!-- 操作按钮栏（叫/抢地主、加倍、出牌/提示/不出、结算后查看桌面时返回结算） -->
+      <div id="action-bar" class="action-bar"></div>
+
+      <!-- 选牌牌型实时提示胶囊 -->
+      <div id="selection-hint-pill" class="selection-hint-pill hidden"></div>
+
+      <!-- 本人手牌扇区（支持点击 + 按住滑动连选） -->
+      <div class="my-hand-wrapper">
+        <div id="my-hand-cards" class="my-hand-cards"></div>
+        <!-- 托管遮罩条 -->
+        <div id="hosted-banner" class="hosted-banner hidden">
+          <span>🤖 当前处于自动托管出牌中</span>
+          <button id="btn-cancel-hosted" class="btn-gold btn-sm">取消托管</button>
+        </div>
+      </div>
+
+      <!-- 底部左右：本人信息 + 右下角快捷语音/表情/实时聊天栏 -->
+      <div class="bottom-hud-bar">
+        <div id="seat-bottom" class="my-profile-strip">
+          <div class="player-card-frame my-frame" data-pos="bottom">
+            <div class="role-hat hidden">🎩 地主</div>
+            <div class="avatar-circle">😎</div>
+            <div class="player-meta">
+              <div class="player-name">我</div>
+              <div class="player-coins">🪙 10,000</div>
+            </div>
+            <div class="player-tags"></div>
+          </div>
+          <div class="speech-bubble bubble-bottom hidden"></div>
+          <div class="big-emoji-pop emoji-bottom hidden"></div>
+        </div>
+
+        <div class="social-toolbar">
+          <button id="btn-open-voice" class="social-btn">
+            <span>🗣️</span> 快捷语 / 表情
+          </button>
+          <button id="btn-open-chat" class="social-btn">
+            <span>💬</span> 聊天
+            <span id="chat-unread-badge" class="unread-dot hidden">0</span>
+          </button>
+        </div>
+      </div>
+    </footer>
+
+    <!-- 快捷嘲讽语音 + 互动大表情弹窗 -->
+    <div id="voice-drawer" class="floating-panel voice-panel hidden">
+      <div class="panel-tabs">
+        <button class="tab-btn active" data-tab="voices">🎙️ 经典语音</button>
+        <button class="tab-btn" data-tab="emojis">😆 互动表情</button>
+        <button id="btn-close-voice" class="panel-close">✕</button>
+      </div>
+      <div id="tab-voices" class="tab-body active">
+        <div id="quick-voice-list" class="quick-voice-list"></div>
+      </div>
+      <div id="tab-emojis" class="tab-body">
+        <div id="emoji-grid" class="emoji-grid"></div>
+      </div>
+    </div>
+
+    <!-- 房间内实时文字聊天抽屉 -->
+    <aside id="chat-drawer" class="floating-panel chat-panel hidden">
+      <div class="chat-header">
+        <span>💬 牌桌实时聊天</span>
+        <button id="btn-close-chat" class="panel-close">✕</button>
+      </div>
+      <div id="chat-messages" class="chat-messages"></div>
+      <form id="chat-form" class="chat-input-row">
+        <input id="chat-input" type="text" maxlength="120" placeholder="输入聊天内容，回车发送..." autocomplete="off" />
+        <button type="submit" class="btn-gold btn-sm">发送</button>
+      </form>
+    </aside>
+
+    <!-- 对局战绩结算弹窗 -->
+    <div id="settlement-modal" class="settlement-backdrop hidden">
+      <div class="settlement-card">
+        <div id="settlement-banner" class="settlement-banner win">
+          <div id="settlement-title" class="settlement-title">🏆 农民胜利！</div>
+          <div id="settlement-tags" class="settlement-tags"></div>
+        </div>
+
+        <div class="settlement-table-wrap">
+          <table class="settlement-table">
+            <thead>
+              <tr>
+                <th>玩家</th>
+                <th>身份</th>
+                <th>加倍</th>
+                <th>结算倍数</th>
+                <th>欢乐豆增减</th>
+              </tr>
+            </thead>
+            <tbody id="settlement-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="settlement-actions">
+          <button id="btn-peek-table" class="btn-ghost">👀 查看桌面摊牌</button>
+          <button id="btn-play-again" class="btn-gold btn-lg">🔥 再来一局</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

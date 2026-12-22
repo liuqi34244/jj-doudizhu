@@ -1,0 +1,19 @@
+{
+  "name": "jj-doudizhu-online",
+  "version": "1.0.0",
+  "description": "线上多人实时欢乐/JJ风斗地主（免注册一键开房、专属链接邀请、全屏特效与快捷语音）",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "public": "node start-public.js",
+    "test": "node tests/test-all.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
+  }
+}
