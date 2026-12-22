@@ -1,3 +1,13 @@
+---
+title: JJ风欢乐竞技斗地主
+emoji: 🃏
+colorFrom: green
+colorTo: yellow
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # 🃏 欢乐竞技斗地主（JJ风好友联机版）
 
 免注册极速开房、专属邀请链接一键上桌的线上三人经典斗地主。前后端共享同一个 HTTP/WebSocket 端口（默认 `3000`），非常适合直接部署在云服务器或使用内网穿透发链接给微信/QQ好友。
