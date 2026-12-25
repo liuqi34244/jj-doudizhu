@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>JJ风欢乐竞技斗地主 · 好友联机版</title>
+  <title>欢乐竞技斗地主 · 唯一账号战绩联机版</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -16,13 +16,12 @@
 
   <!-- ==================== 1. 游戏大厅视图 ==================== -->
   <section id="lobby-view" class="view active">
-    <div class="lobby-backdrop-glow"></div>
     <div class="lobby-container">
       <header class="lobby-header">
         <div class="brand-emblem">🃏</div>
         <div>
           <h1 class="brand-title">欢乐竞技斗地主</h1>
-          <p class="brand-subtitle">免注册极速开房 · 复制链接一键约局 · 真人三人经典场</p>
+          <p class="brand-subtitle">唯一账号断线秒回 · 1/2/3分经典叫分 · 0分起步实盘记分战绩</p>
         </div>
       </header>
 
@@ -32,31 +31,152 @@
           <span class="invite-icon">💌</span>
           <div>
             <div class="invite-title">好友邀你上桌对决！</div>
-            <div class="invite-desc">目标房间号：<strong id="invite-room-code">------</strong>，确认下方昵称即可立即入座</div>
+            <div class="invite-desc">
+              目标房间号：<strong id="invite-room-code">------</strong>
+              <span id="invite-auth-hint">（登录后将自动用你的唯一账号进入该牌桌）</span>
+            </div>
           </div>
         </div>
-        <button id="btn-accept-invite" class="btn-gold btn-lg">立即加入牌桌</button>
+        <button id="btn-accept-invite" class="btn-gold btn-lg hidden">立即加入牌桌</button>
       </div>
 
       <div class="lobby-grid">
-        <!-- 左侧：个人形象与快速开房 -->
-        <div class="glass-card profile-card">
-          <h2 class="card-section-title">👤 你的牌桌形象</h2>
+        <!-- 左侧 A：未登录时显示【唯一账号登录 / 注册】卡片 -->
+        <div id="auth-card" class="glass-card auth-card">
+          <div class="auth-tabs">
+            <button type="button" class="auth-tab-btn active" data-auth-tab="login">🔐 账号登录</button>
+            <button type="button" class="auth-tab-btn" data-auth-tab="register">✨ 注册新账号</button>
+          </div>
 
-          <div class="profile-preview">
-            <div id="selected-avatar-preview" class="big-avatar">😎</div>
-            <div class="nickname-field">
-              <label for="nickname-input">玩家昵称</label>
-              <input id="nickname-input" type="text" maxlength="14" placeholder="输入你的响亮昵称..." />
+          <!-- 登录表单 -->
+          <form id="login-form" class="auth-form">
+            <div class="form-field">
+              <label for="login-username">唯一账号</label>
+              <input id="login-username" type="text" maxlength="16" placeholder="输入你的账号..." autocomplete="username" required />
+            </div>
+            <div class="form-field">
+              <label for="login-password">登录密码</label>
+              <input id="login-password" type="password" maxlength="32" placeholder="输入密码..." autocomplete="current-password" required />
+            </div>
+            <p class="auth-tip">💡 使用唯一账号登录，断线、刷新或点邀请链接都能随时回到原座位，战绩永久保留。</p>
+            <button type="submit" class="btn-gold btn-xl">登录进入大厅</button>
+          </form>
+
+          <!-- 注册表单 -->
+          <form id="register-form" class="auth-form hidden">
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="reg-username">唯一账号 (2~16位)</label>
+                <input id="reg-username" type="text" maxlength="16" placeholder="字母/数字/中文" autocomplete="username" required />
+              </div>
+              <div class="form-field">
+                <label for="reg-password">设置密码 (≥3位)</label>
+                <input id="reg-password" type="password" maxlength="32" placeholder="设置登录密码" autocomplete="new-password" required />
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="reg-nickname">牌桌显示昵称（选填，默认同账号）</label>
+              <input id="reg-nickname" type="text" maxlength="14" placeholder="给大家看的响亮昵称..." />
+            </div>
+            <div class="avatar-picker-label">选择你的专属头像</div>
+            <div id="reg-avatar-grid" class="avatar-grid compact"></div>
+            <p class="auth-tip">🏆 注册后初始积分为 <strong>0 分</strong>，按每场对局实打实累计胜负总分。</p>
+            <button type="submit" class="btn-gold btn-xl">注册并登录（初始 0 分）</button>
+          </form>
+        </div>
+
+        <!-- 左侧 B：已登录时显示【个人账号总览与快速开房】卡片 -->
+        <div id="profile-card" class="glass-card profile-card hidden">
+          <div class="account-header-row">
+            <div class="account-user-box">
+              <div id="selected-avatar-preview" class="big-avatar">😎</div>
+              <div>
+                <div class="account-nickname-line">
+                  <strong id="profile-nickname-text" class="account-nickname">牌友</strong>
+                  <span id="profile-username-tag" class="account-username-tag">@user</span>
+                </div>
+                <div class="account-mini-actions">
+                  <button id="btn-toggle-edit-profile" type="button" class="link-pill-btn">✏️ 修改形象</button>
+                  <button id="btn-logout" type="button" class="link-pill-btn danger">退出账号</button>
+                </div>
+              </div>
+            </div>
+            <button id="btn-open-records-lobby" type="button" class="btn-blue btn-sm">📊 我的战绩</button>
+          </div>
+
+          <!-- 账号实时战绩概览条（初始 0 分） -->
+          <div class="stats-strip">
+            <div class="stat-cell">
+              <span class="stat-label">累计总分</span>
+              <strong id="stat-total-score" class="stat-val gold">0</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">总场次</span>
+              <strong id="stat-games-played" class="stat-val">0</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">胜 / 负</span>
+              <strong id="stat-win-lose" class="stat-val">0 / 0</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">胜率</span>
+              <strong id="stat-win-rate" class="stat-val">0%</strong>
             </div>
           </div>
 
-          <div class="avatar-picker-label">选择头像</div>
-          <div id="avatar-grid" class="avatar-grid"></div>
+          <!-- 折叠式修改昵称与头像面板 -->
+          <div id="edit-profile-box" class="edit-profile-box hidden">
+            <div class="nickname-field">
+              <label for="nickname-input">修改牌桌昵称</label>
+              <input id="nickname-input" type="text" maxlength="14" placeholder="输入新昵称..." />
+            </div>
+            <div class="avatar-picker-label" style="margin-top: 10px;">切换头像</div>
+            <div id="avatar-grid" class="avatar-grid compact"></div>
+            <div class="edit-profile-btns">
+              <button id="btn-cancel-profile" type="button" class="btn-ghost btn-sm">取消</button>
+              <button id="btn-save-profile" type="button" class="btn-gold btn-sm">保存修改</button>
+            </div>
+          </div>
+
+          <!-- 玩法模式选择器（支持后续扩展不洗牌等新模式） -->
+          <div class="mode-selector-block">
+            <div class="avatar-picker-label">牌局玩法模式</div>
+            <div id="mode-selector-list" class="mode-selector-list"></div>
+          </div>
+
+          <!-- 建房规则设置：叫分/叫抢、局数、封顶上限 -->
+          <div class="room-config-block">
+            <div class="config-row">
+              <span class="config-label">叫地主</span>
+              <div class="config-chips" id="cfg-bid-mode">
+                <button type="button" class="config-chip selected" data-val="score">叫分 (1/2/3分)</button>
+                <button type="button" class="config-chip" data-val="rob">叫抢 (抢地主×2)</button>
+              </div>
+            </div>
+            <div class="config-row">
+              <span class="config-label">局数</span>
+              <select id="cfg-max-rounds" class="config-select">
+                <option value="0">不限局数</option>
+                <option value="3">3 局</option>
+                <option value="6" selected>6 局</option>
+                <option value="9">9 局</option>
+                <option value="12">12 局</option>
+              </select>
+              <span class="config-label" style="margin-left: 8px;">封顶</span>
+              <select id="cfg-max-score" class="config-select">
+                <option value="0">不封顶</option>
+                <option value="8">8 分</option>
+                <option value="16">16 分</option>
+                <option value="32" selected>32 分</option>
+                <option value="64">64 分</option>
+                <option value="128">128 分</option>
+              </select>
+            </div>
+          </div>
 
           <div class="lobby-actions">
             <button id="btn-create-room" class="btn-gold btn-xl">
-              <span class="btn-icon">✨</span> 免注册一键开房
+              <span class="btn-icon">✨</span> 创建新牌桌
             </button>
 
             <div class="join-code-row">
@@ -73,7 +193,7 @@
             <button id="btn-refresh-rooms" class="btn-ghost-sm">🔄 刷新</button>
           </div>
           <div id="lobby-rooms-list" class="rooms-list">
-            <div class="empty-rooms">暂无公开牌桌，点击左侧「免注册一键开房」创建第一桌吧！</div>
+            <div class="empty-rooms">暂无公开牌桌，登录账号后点击左侧「创建新牌桌」开第一局吧！</div>
           </div>
         </div>
       </div>
@@ -87,13 +207,14 @@
       <div class="topbar-left">
         <button id="btn-leave-room" class="top-pill-btn danger-hover" title="离开房间">🚪 退出</button>
         <div class="room-badge">
+          <span id="hud-mode-badge" class="mode-mini-tag">经典叫分</span>
           <span class="room-label">房号</span>
           <strong id="hud-room-id">------</strong>
           <button id="btn-copy-link-top" class="copy-mini-btn">🔗 复制邀请链接</button>
         </div>
       </div>
 
-      <!-- 顶部中央：三张底牌 + 底分与实时倍数 -->
+      <!-- 顶部中央：三张底牌 + 叫分与实时倍数 -->
       <div class="topbar-center">
         <div class="bottom-cards-box">
           <span class="box-caption">底牌</span>
@@ -105,8 +226,8 @@
         </div>
         <div class="score-mult-box">
           <div class="metric-item">
-            <span class="metric-label">底分</span>
-            <strong id="hud-base-score">100</strong>
+            <span class="metric-label">叫分</span>
+            <strong id="hud-bid-score">待定</strong>
           </div>
           <div class="metric-divider"></div>
           <div class="metric-item">
@@ -117,16 +238,17 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btn-open-records-table" class="top-pill-btn">📊 战绩</button>
         <button id="btn-toggle-hosted" class="top-pill-btn hidden">🤖 托管</button>
         <button id="btn-toggle-bgm" class="top-pill-btn active">🎵 音乐</button>
-        <button id="btn-toggle-sfx" class="top-pill-btn active">🔊 语音音效</button>
+        <button id="btn-toggle-sfx" class="top-pill-btn active">🔊 音效</button>
       </div>
     </header>
 
     <!-- 拟真绿绒竞技桌面主体 -->
     <main class="poker-arena">
       <div class="arena-felt-ring">
-        <div class="arena-watermark">欢乐竞技斗地主 · 经典三人场</div>
+        <div id="arena-watermark" class="arena-watermark">欢乐竞技斗地主 · 经典叫分场</div>
       </div>
 
       <!-- 左侧玩家（上家） -->
@@ -136,16 +258,14 @@
           <div class="avatar-circle" title="点击头像扔互动道具">❔</div>
           <div class="player-meta">
             <div class="player-name">等待加入...</div>
-            <div class="player-coins">🪙 --</div>
+            <div class="player-coins">🏆 --</div>
           </div>
           <div class="player-tags"></div>
         </div>
-        <!-- 剩余牌背计数与报单警报灯 -->
         <div class="remain-counter hidden">
           <div class="card-back-icon"><span class="remain-num">17</span></div>
           <div class="siren-lamp hidden" title="报单/报双警报">🚨</div>
         </div>
-        <!-- 社交语音/表情气泡 -->
         <div class="speech-bubble hidden"></div>
         <div class="big-emoji-pop hidden"></div>
       </div>
@@ -157,7 +277,7 @@
           <div class="avatar-circle" title="点击头像扔互动道具">❔</div>
           <div class="player-meta">
             <div class="player-name">等待加入...</div>
-            <div class="player-coins">🪙 --</div>
+            <div class="player-coins">🏆 --</div>
           </div>
           <div class="player-tags"></div>
         </div>
@@ -184,10 +304,15 @@
       <div id="waiting-panel" class="waiting-panel">
         <div class="waiting-title">等待好友入座开局 (<span id="waiting-count">1</span>/3)</div>
         <div class="waiting-room-code">房间号：<strong id="waiting-code-text">------</strong></div>
-        <p class="waiting-tip">将下方专属链接发给微信/QQ好友，点开即可直接进入本桌！</p>
+        <p class="waiting-tip">将专属链接发给好友，对方登录自己的唯一账号即可上桌，断线随时可回！</p>
         <div class="waiting-buttons">
           <button id="btn-copy-invite-main" class="btn-blue btn-lg">📋 复制专属邀请链接</button>
           <button id="btn-ready-toggle" class="btn-gold btn-lg">✋ 准备开局</button>
+        </div>
+        <div class="waiting-bot-controls">
+          <button id="btn-add-bot" class="btn-ghost btn-sm">🤖 加 1 个机器人</button>
+          <button id="btn-fill-bots" class="btn-ghost btn-sm">⚡ 补满机器人自测</button>
+          <button id="btn-remove-bots" class="btn-ghost btn-sm hidden">🧹 移除机器人</button>
         </div>
       </div>
 
@@ -205,7 +330,7 @@
 
     <!-- 底部：本人操作区、手牌区与个人头像信息 -->
     <footer class="my-footer-area">
-      <!-- 操作按钮栏（叫/抢地主、加倍、出牌/提示/不出、结算后查看桌面时返回结算） -->
+      <!-- 操作按钮栏（1/2/3叫分、加倍、出牌/提示/不出） -->
       <div id="action-bar" class="action-bar"></div>
 
       <!-- 选牌牌型实时提示胶囊 -->
@@ -214,7 +339,6 @@
       <!-- 本人手牌扇区（支持点击 + 按住滑动连选） -->
       <div class="my-hand-wrapper">
         <div id="my-hand-cards" class="my-hand-cards"></div>
-        <!-- 托管遮罩条 -->
         <div id="hosted-banner" class="hosted-banner hidden">
           <span>🤖 当前处于自动托管出牌中</span>
           <button id="btn-cancel-hosted" class="btn-gold btn-sm">取消托管</button>
@@ -229,7 +353,7 @@
             <div class="avatar-circle">😎</div>
             <div class="player-meta">
               <div class="player-name">我</div>
-              <div class="player-coins">🪙 10,000</div>
+              <div class="player-coins">🏆 0 分</div>
             </div>
             <div class="player-tags"></div>
           </div>
@@ -277,7 +401,7 @@
       </form>
     </aside>
 
-    <!-- 对局战绩结算弹窗 -->
+    <!-- 单局结束战绩结算弹窗 -->
     <div id="settlement-modal" class="settlement-backdrop hidden">
       <div class="settlement-card">
         <div id="settlement-banner" class="settlement-banner win">
@@ -292,8 +416,9 @@
                 <th>玩家</th>
                 <th>身份</th>
                 <th>加倍</th>
-                <th>结算倍数</th>
-                <th>欢乐豆增减</th>
+                <th>倍数</th>
+                <th>本局得分</th>
+                <th>本场最终分</th>
               </tr>
             </thead>
             <tbody id="settlement-tbody"></tbody>
@@ -307,6 +432,42 @@
       </div>
     </div>
   </section>
+
+  <!-- ==================== 3. 全局个人历史战绩弹窗 ==================== -->
+  <div id="records-modal" class="settlement-backdrop hidden">
+    <div class="records-card">
+      <div class="records-header">
+        <div>
+          <h3 class="records-title">📊 个人历史战绩总览</h3>
+          <p id="records-subtitle" class="records-subtitle">@user · 初始 0 分实盘累计</p>
+        </div>
+        <button id="btn-close-records" class="panel-close" title="关闭">✕</button>
+      </div>
+
+      <div class="records-summary-grid">
+        <div class="rec-stat-box">
+          <span>当前总分</span>
+          <strong id="rec-total-score" class="gold">0</strong>
+        </div>
+        <div class="rec-stat-box">
+          <span>累计场次</span>
+          <strong id="rec-games">0</strong>
+        </div>
+        <div class="rec-stat-box">
+          <span>胜 / 负</span>
+          <strong id="rec-win-lose">0 / 0</strong>
+        </div>
+        <div class="rec-stat-box">
+          <span>总胜率</span>
+          <strong id="rec-win-rate">0%</strong>
+        </div>
+      </div>
+
+      <div id="records-history-list" class="records-history-list">
+        <div class="empty-rooms">暂无历史对局记录，快去打第一场吧！</div>
+      </div>
+    </div>
+  </div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script type="module" src="/js/app.js"></script>

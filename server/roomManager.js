@@ -1,41 +1,51 @@
 // server/roomManager.js
-import {
-  dealCards,
-  sortCardsDesc,
-  analyzeHand,
-  canHandBeat,
-  sortPlayedCardsForDisplay,
-  findHintHands,
-  HAND_TYPES,
-} from '../shared/doudizhu.js';
+// 房间与唯一账号会话编排层：管理房间进出、跨连接/断线重连、回合计时器、聊天互动及战绩入库
 
-const BASE_SCORE = 100;
-const INITIAL_COINS = 10000;
-const RELIEF_THRESHOLD = 1000;
-const RELIEF_AMOUNT = 5000;
+import {
+  GAME_MODES,
+  DEFAULT_MODE_ID,
+  DEFAULT_ROOM_CONFIG,
+  ROUND_OPTIONS,
+  MAX_SCORE_OPTIONS,
+  QUICK_VOICES,
+} from '../shared/doudizhu.js';
+import {
+  createGameRound,
+  applyBidScore,
+  applyRobBid,
+  assignLandlord,
+  applyDoubleChoice,
+  applyPlayCards,
+  applyPassTurn,
+  decideAutoPlay,
+  getPersonalMultiplier,
+  computeRoundScores,
+} from './gameEngine.js';
+
+import {
+  createBotSeat,
+  decideBotBidScore,
+  decideBotRob,
+  decideBotDouble,
+  decideBotPlay,
+} from './botPlayer.js';
 
 const BID_TIMEOUT_SEC = 20;
 const DOUBLE_TIMEOUT_SEC = 12;
 const PLAY_TIMEOUT_SEC = 30;
 const HOSTED_DELAY_MS = 1100;
+const BOT_ACTION_DELAY_MS = 850;
 
-export const QUICK_VOICES = [
-  { id: 'v1', text: '快点啊，我等得花儿都谢了！' },
-  { id: 'v2', text: '你的牌打得也太好了！' },
-  { id: 'v3', text: '合作愉快！' },
-  { id: 'v4', text: '不要走，决战到天亮！' },
-  { id: 'v5', text: '你是MM还是GG啊？' },
-  { id: 'v6', text: '不好意思，刚才卡了一下！' },
-  { id: 'v7', text: '这把牌太顺了，稳赢！' },
-  { id: 'v8', text: '手下留情，给条活路吧！' },
-];
+export { QUICK_VOICES };
 
 export class RoomManager {
-  constructor(io) {
+  constructor(io, userStore) {
     this.io = io;
-    this.rooms = new Map(); // roomId -> Room
-    this.tokenToRoom = new Map(); // playerToken -> roomId
-    this.socketToToken = new Map(); // socket.id -> playerToken
+    this.userStore = userStore;
+    this.rooms = new Map();            // roomId -> Room
+    this.userIdToRoom = new Map();     // userId -> roomId
+    this.userIdToSocketId = new Map(); // userId -> active socket.id
+    this.socketToUserId = new Map();   // socket.id -> userId
   }
 
   generateRoomId() {
@@ -46,21 +56,94 @@ export class RoomManager {
     return code;
   }
 
+  getEnabledModesList() {
+    return Object.values(GAME_MODES).filter((m) => m.enabled);
+  }
+
+  /**
+   * 绑定唯一账号与当前 Socket 连接（若该账号在旧页面有残留连接，自动平滑接管）
+   */
+  bindUserSocket(user, socket) {
+    const prevSocketId = this.userIdToSocketId.get(user.userId);
+    if (prevSocketId && prevSocketId !== socket.id) {
+      this.socketToUserId.delete(prevSocketId);
+      const oldSock = this.io.sockets.sockets.get(prevSocketId);
+      if (oldSock) {
+        oldSock.emit('session_replaced', {
+          text: '你的账号已在新的页面或设备登录，当前连接已切换',
+        });
+      }
+    }
+    this.userIdToSocketId.set(user.userId, socket.id);
+    this.socketToUserId.set(socket.id, user.userId);
+  }
+
+  /**
+   * 尝试恢复该唯一账号未完成的房间座位（断线重连 / 重新点链接进来均回到原座位）
+   */
+  tryResumeUserRoom(user, socket) {
+    this.bindUserSocket(user, socket);
+    const activeRoomId = this.userIdToRoom.get(user.userId);
+    if (activeRoomId && this.rooms.has(activeRoomId)) {
+      const res = this.joinRoom({ roomId: activeRoomId, user, socket });
+      if (res.ok) {
+        return { inRoom: true, roomId: activeRoomId, seat: res.seat };
+      }
+    }
+    return { inRoom: false, roomId: null };
+  }
+
+  /**
+   * 当玩家在大厅或房间修改昵称/头像后同步座位展示
+   */
+  syncUserProfileInRoom(user) {
+    const roomId = this.userIdToRoom.get(user.userId);
+    if (!roomId) return;
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    const seatPlayer = room.seats.find((s) => s && s.userId === user.userId);
+    if (seatPlayer) {
+      seatPlayer.nickname = user.nickname;
+      seatPlayer.avatar = user.avatar;
+      seatPlayer.score = user.score;
+      this.broadcastRoomState(room);
+      this.broadcastLobbyRooms();
+    }
+  }
+
+  normalizeRoomConfig(raw = {}) {
+    const bidMode = raw.bidMode === 'rob' ? 'rob' : DEFAULT_ROOM_CONFIG.bidMode;
+    const allowedRounds = new Set(ROUND_OPTIONS.map((o) => o.value));
+    const allowedMaxScore = new Set(MAX_SCORE_OPTIONS.map((o) => o.value));
+    const rVal = Number(raw.maxRounds);
+    const mVal = Number(raw.maxScore);
+    return {
+      bidMode,
+      maxRounds: allowedRounds.has(rVal) ? rVal : DEFAULT_ROOM_CONFIG.maxRounds,
+      maxScore: allowedMaxScore.has(mVal) ? mVal : DEFAULT_ROOM_CONFIG.maxScore,
+    };
+  }
+
   getPublicRoomsList() {
     const list = [];
     for (const room of this.rooms.values()) {
       const players = room.seats.filter(Boolean).map((p) => ({
+        userId: p.userId,
         nickname: p.nickname,
         avatar: p.avatar,
       }));
       if (players.length > 0) {
+        const modeMeta = GAME_MODES[room.modeId] || GAME_MODES[DEFAULT_MODE_ID];
         list.push({
           roomId: room.roomId,
           roomName: room.roomName,
+          modeId: room.modeId,
+          modeName: modeMeta.name,
+          roomConfig: room.roomConfig,
+          roundNumber: room.roundNumber,
           phase: room.phase,
           playerCount: players.length,
           players,
-          baseScore: room.baseScore,
         });
       }
     }
@@ -71,23 +154,30 @@ export class RoomManager {
     this.io.to('lobby').emit('lobby_rooms', this.getPublicRoomsList());
   }
 
-  createRoom({ token, nickname, avatar, socket, roomName }) {
-    // 若玩家已在旧房间，先尝试离开旧等待房间或重回正在进行的房间
-    const existingRoomId = this.tokenToRoom.get(token);
+  createRoom({ user, socket, roomName, modeId = DEFAULT_MODE_ID, roomConfig = {} }) {
+    this.bindUserSocket(user, socket);
+
+    const existingRoomId = this.userIdToRoom.get(user.userId);
     if (existingRoomId) {
       const existingRoom = this.rooms.get(existingRoomId);
       if (existingRoom && existingRoom.phase !== 'WAITING' && existingRoom.phase !== 'SETTLEMENT') {
-        return { error: `你有一局正在进行的对局（房间 ${existingRoomId}），正在为你重连`, reconnectRoomId: existingRoomId };
+        return {
+          error: `你有一局正在进行的对局（房间 ${existingRoomId}），已自动为你重连`,
+          reconnectRoomId: existingRoomId,
+        };
       }
-      this.leaveRoom(token);
+      this.leaveRoom(user.userId);
     }
 
+    const validMode = GAME_MODES[modeId]?.enabled ? modeId : DEFAULT_MODE_ID;
+    const normalizedConfig = this.normalizeRoomConfig(roomConfig);
     const roomId = this.generateRoomId();
     const room = {
       roomId,
-      roomName: (roomName || `${nickname}的牌桌`).slice(0, 20),
-      ownerToken: token,
-      baseScore: BASE_SCORE,
+      roomName: (roomName || `${user.nickname}的牌桌`).slice(0, 20),
+      modeId: validMode,
+      roomConfig: normalizedConfig,
+      ownerUserId: user.userId,
       phase: 'WAITING', // WAITING | BIDDING | DOUBLING | PLAYING | SETTLEMENT
       seats: [null, null, null],
       chatHistory: [],
@@ -96,14 +186,17 @@ export class RoomManager {
       deadline: null,
       redealCount: 0,
       roundNumber: 0,
+      seriesComplete: false,
       cleanupTimer: null,
     };
 
     this.rooms.set(roomId, room);
-    return this.joinRoom({ roomId, token, nickname, avatar, socket });
+    return this.joinRoom({ roomId, user, socket });
   }
 
-  joinRoom({ roomId, token, nickname, avatar, socket }) {
+  joinRoom({ roomId, user, socket }) {
+    this.bindUserSocket(user, socket);
+
     const cleanId = String(roomId || '').trim();
     const room = this.rooms.get(cleanId);
     if (!room) {
@@ -115,18 +208,20 @@ export class RoomManager {
       room.cleanupTimer = null;
     }
 
-    // 检查是否断线重连（本身就在座位上）
-    const existingSeatIdx = room.seats.findIndex((s) => s && s.token === token);
+    // 1. 唯一账号已在座位上 -> 无缝断线重连 / 跨窗口重回原座位！
+    const existingSeatIdx = room.seats.findIndex((s) => s && s.userId === user.userId);
     if (existingSeatIdx !== -1) {
       const player = room.seats[existingSeatIdx];
       player.socketId = socket.id;
       player.online = true;
       player.hosted = false; // 重连自动解除断线托管
-      if (nickname) player.nickname = nickname.slice(0, 14);
-      if (avatar) player.avatar = avatar;
+      player.nickname = user.nickname;
+      player.avatar = user.avatar;
+      player.score = user.score;
+      player.winCount = user.winCount;
+      player.loseCount = user.loseCount;
 
-      this.socketToToken.set(socket.id, token);
-      this.tokenToRoom.set(token, cleanId);
+      this.userIdToRoom.set(user.userId, cleanId);
       socket.leave('lobby');
       socket.join(cleanId);
 
@@ -135,20 +230,23 @@ export class RoomManager {
       return { ok: true, roomId: cleanId, seat: existingSeatIdx, reconnected: true };
     }
 
-    // 检查该玩家是否在其他进行中的房间
-    const otherRoomId = this.tokenToRoom.get(token);
+    // 2. 检查该账号是否还在其他进行中的房间里未打完
+    const otherRoomId = this.userIdToRoom.get(user.userId);
     if (otherRoomId && otherRoomId !== cleanId) {
       const otherRoom = this.rooms.get(otherRoomId);
       if (otherRoom && otherRoom.phase !== 'WAITING' && otherRoom.phase !== 'SETTLEMENT') {
-        return { error: `你仍在房间 ${otherRoomId} 对局中`, reconnectRoomId: otherRoomId };
+        return {
+          error: `你的账号仍在房间 ${otherRoomId} 对局中，正在为你重连回原牌局`,
+          reconnectRoomId: otherRoomId,
+        };
       }
-      this.leaveRoom(token);
+      this.leaveRoom(user.userId);
     }
 
-    // 找空座位
+    // 3. 新入座
     const emptySeat = room.seats.findIndex((s) => s === null);
     if (emptySeat === -1) {
-      return { error: '该房间已满 3 人，请让朋友创建新房间或稍后再试' };
+      return { error: '该房间已满 3 人，请创建新房间或稍后再试' };
     }
 
     if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
@@ -157,26 +255,26 @@ export class RoomManager {
 
     room.seats[emptySeat] = {
       seat: emptySeat,
-      token,
+      userId: user.userId,
+      username: user.username,
       socketId: socket.id,
-      nickname: (nickname || `牌友${Math.floor(100 + Math.random() * 900)}`).slice(0, 14),
-      avatar: avatar || '😎',
-      coins: INITIAL_COINS,
+      nickname: user.nickname,
+      avatar: user.avatar,
+      score: user.score, // 真实账号累计总分（初始为 0）
       ready: false,
       online: true,
       hosted: false,
-      winCount: 0,
-      loseCount: 0,
+      winCount: user.winCount,
+      loseCount: user.loseCount,
       lastVoiceAt: 0,
     };
 
-    this.socketToToken.set(socket.id, token);
-    this.tokenToRoom.set(token, cleanId);
+    this.userIdToRoom.set(user.userId, cleanId);
     socket.leave('lobby');
     socket.join(cleanId);
 
     this.io.to(cleanId).emit('system_toast', {
-      text: `${room.seats[emptySeat].nickname} 加入了房间`,
+      text: `${user.nickname} 加入了房间`,
     });
 
     this.broadcastRoomState(room);
@@ -184,20 +282,20 @@ export class RoomManager {
     return { ok: true, roomId: cleanId, seat: emptySeat, reconnected: false };
   }
 
-  leaveRoom(token) {
-    const roomId = this.tokenToRoom.get(token);
+  leaveRoom(userId) {
+    const roomId = this.userIdToRoom.get(userId);
     if (!roomId) return { ok: true };
     const room = this.rooms.get(roomId);
     if (!room) {
-      this.tokenToRoom.delete(token);
+      this.userIdToRoom.delete(userId);
       return { ok: true };
     }
 
     if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
-      return { error: '对局进行中无法直接退出房间，可开启托管' };
+      return { error: '对局进行中无法直接退出房间，可开启托管，断线后登录原账号也可随时回来' };
     }
 
-    const seatIdx = room.seats.findIndex((s) => s && s.token === token);
+    const seatIdx = room.seats.findIndex((s) => s && s.userId === userId);
     if (seatIdx !== -1) {
       const leavingPlayer = room.seats[seatIdx];
       const sock = this.io.sockets.sockets.get(leavingPlayer.socketId);
@@ -210,22 +308,24 @@ export class RoomManager {
         text: `${leavingPlayer.nickname} 离开了房间`,
       });
     }
-    this.tokenToRoom.delete(token);
+    this.userIdToRoom.delete(userId);
 
-    // 若是结算界面有人退出，重置为 WAITING
     if (room.phase === 'SETTLEMENT') {
       room.phase = 'WAITING';
       room.game = null;
     }
 
-    // 检查房间是否空了
     const remaining = room.seats.filter(Boolean);
-    if (remaining.length === 0) {
+    const remainingHumans = remaining.filter((p) => !p.isBot);
+    if (remainingHumans.length === 0) {
       this.clearRoomTimer(room);
+      for (const b of remaining) {
+        this.userIdToRoom.delete(b.userId);
+      }
       this.rooms.delete(roomId);
     } else {
-      if (room.ownerToken === token) {
-        room.ownerToken = remaining[0].token;
+      if (room.ownerUserId === userId) {
+        room.ownerUserId = remainingHumans[0].userId;
       }
       this.broadcastRoomState(room);
     }
@@ -234,21 +334,28 @@ export class RoomManager {
   }
 
   handleDisconnect(socket) {
-    const token = this.socketToToken.get(socket.id);
-    this.socketToToken.delete(socket.id);
-    if (!token) return;
+    const userId = this.socketToUserId.get(socket.id);
+    this.socketToUserId.delete(socket.id);
+    if (!userId) return;
 
-    const roomId = this.tokenToRoom.get(token);
+    // 如果该账号已被更新的 socket 接管，忽略旧 socket 的断开事件
+    if (this.userIdToSocketId.get(userId) === socket.id) {
+      this.userIdToSocketId.delete(userId);
+    } else {
+      return;
+    }
+
+    const roomId = this.userIdToRoom.get(userId);
     if (!roomId) return;
     const room = this.rooms.get(roomId);
     if (!room) return;
 
-    const player = room.seats.find((s) => s && s.token === token);
-    if (!player || player.socketId !== socket.id) return;
+    const player = room.seats.find((s) => s && s.userId === userId);
+    if (!player) return;
 
     player.online = false;
 
-    // 如果在出牌阶段断线，开启托管保证另外两位朋友不卡死，重连回来自动恢复
+    // 出牌阶段断线自动开启临时托管，账号重连回来立即恢复手牌并解除托管
     if (room.phase === 'PLAYING') {
       player.hosted = true;
       if (room.game && room.game.currentTurn === player.seat) {
@@ -258,36 +365,38 @@ export class RoomManager {
 
     this.broadcastRoomState(room);
 
-    // 如果所有人都离线，保留房间 10 分钟后自动清理
-    if (room.seats.filter(Boolean).every((p) => !p.online)) {
+    // 若全桌真人玩家均离线，保留房间 30 分钟等待大家重连回来，超时再自动回收内存
+    if (room.seats.filter((p) => p && !p.isBot).every((p) => !p.online)) {
       if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
       room.cleanupTimer = setTimeout(() => {
-        if (room.seats.filter(Boolean).every((p) => !p.online)) {
+        if (room.seats.filter((p) => p && !p.isBot).every((p) => !p.online)) {
           this.clearRoomTimer(room);
           for (const p of room.seats) {
-            if (p) this.tokenToRoom.delete(p.token);
+            if (p) this.userIdToRoom.delete(p.userId);
           }
           this.rooms.delete(roomId);
           this.broadcastLobbyRooms();
         }
-      }, 10 * 60 * 1000);
+      }, 30 * 60 * 1000);
     }
   }
 
-  toggleReady(token) {
-    const room = this.getRoomByToken(token);
+  toggleReady(userId) {
+    const room = this.getRoomByUserId(userId);
     if (!room) return { error: '未在房间中' };
     if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
       return { error: '当前阶段不可准备' };
     }
+    if (room.seriesComplete) {
+      return { error: `本场已打满 ${room.roomConfig.maxRounds} 局结束，请退出返回大厅重新开房` };
+    }
 
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '未找到座位' };
 
     player.ready = !player.ready;
     this.broadcastRoomState(room);
 
-    // 满 3 人且全部准备 -> 立即发牌开局！
     const allSeated = room.seats.every((s) => s !== null);
     const allReady = allSeated && room.seats.every((s) => s.ready);
     if (allReady) {
@@ -297,10 +406,100 @@ export class RoomManager {
     return { ok: true, ready: player.ready };
   }
 
-  toggleHosted(token, forceValue = null) {
-    const room = this.getRoomByToken(token);
+  /**
+   * 往当前房间的空座位添加 1 名机器人（自查调试 / 陪练用）
+   */
+  addBot(userId) {
+    const room = this.getRoomByUserId(userId);
+    if (!room) return { error: '未在房间中' };
+    if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
+      return { error: '仅在等待开局或结算阶段可添加机器人' };
+    }
+
+    const emptySeat = room.seats.findIndex((s) => s === null);
+    if (emptySeat === -1) return { error: '房间已满 3 人' };
+
+    const existingNames = new Set(room.seats.filter(Boolean).map((p) => p.nickname));
+    const bot = createBotSeat(emptySeat, existingNames);
+    room.seats[emptySeat] = bot;
+    this.userIdToRoom.set(bot.userId, room.roomId);
+
+    this.io.to(room.roomId).emit('system_toast', {
+      text: `${bot.nickname} 已入座（自动准备）`,
+    });
+
+    this.broadcastRoomState(room);
+    this.broadcastLobbyRooms();
+
+    const allSeated = room.seats.every((s) => s !== null);
+    const allReady = allSeated && room.seats.every((s) => s.ready);
+    if (allReady) {
+      room.redealCount = 0;
+      this.startNewDeal(room);
+    }
+    return { ok: true, botSeat: emptySeat, bot };
+  }
+
+  /**
+   * 一键补满所有空座位为机器人（单人快速自查开局）
+   */
+  fillBots(userId) {
+    const room = this.getRoomByUserId(userId);
+    if (!room) return { error: '未在房间中' };
+    if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
+      return { error: '仅在等待开局或结算阶段可补满机器人' };
+    }
+
+    let added = 0;
+    while (room.seats.some((s) => s === null)) {
+      const res = this.addBot(userId);
+      if (res.error) break;
+      added += 1;
+      if (room.phase === 'BIDDING') break;
+    }
+
+    if (added === 0) return { error: '房间已满 3 人' };
+    return { ok: true, added };
+  }
+
+  /**
+   * 移除房间内所有机器人（等待或结算阶段）
+   */
+  removeBots(userId) {
+    const room = this.getRoomByUserId(userId);
+    if (!room) return { error: '未在房间中' };
+    if (room.phase !== 'WAITING' && room.phase !== 'SETTLEMENT') {
+      return { error: '对局进行中无法移除机器人' };
+    }
+
+    let removed = 0;
+    for (let i = 0; i < 3; i++) {
+      const p = room.seats[i];
+      if (p && p.isBot) {
+        this.userIdToRoom.delete(p.userId);
+        room.seats[i] = null;
+        removed += 1;
+      }
+    }
+
+    if (removed > 0) {
+      if (room.phase === 'SETTLEMENT') {
+        room.phase = 'WAITING';
+        room.game = null;
+      }
+      this.io.to(room.roomId).emit('system_toast', {
+        text: `已移除 ${removed} 名机器人`,
+      });
+      this.broadcastRoomState(room);
+      this.broadcastLobbyRooms();
+    }
+    return { ok: true, removed };
+  }
+
+  toggleHosted(userId, forceValue = null) {
+    const room = this.getRoomByUserId(userId);
     if (!room || room.phase !== 'PLAYING') return { error: '仅在出牌阶段可切换托管' };
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '未找到玩家' };
 
     player.hosted = forceValue !== null ? Boolean(forceValue) : !player.hosted;
@@ -312,244 +511,238 @@ export class RoomManager {
     return { ok: true, hosted: player.hosted };
   }
 
-  /* ==================== 核心对局状态机 ==================== */
+  /* ==================== 核心对局流程调度 ==================== */
 
   startNewDeal(room) {
     this.clearRoomTimer(room);
-    const { hands, bottomCards } = dealCards();
-    const firstBidder = Math.floor(Math.random() * 3);
-
     room.phase = 'BIDDING';
     room.roundNumber += 1;
+
     for (const p of room.seats) {
       if (p) {
+        if (!p.isBot) {
+          const freshUser = this.userStore.getUserById(p.userId);
+          if (freshUser) p.score = freshUser.score;
+          p.hosted = !p.online;
+        } else {
+          p.hosted = false;
+        }
         p.ready = false;
-        p.hosted = !p.online;
       }
     }
 
-    room.game = {
-      hands, // [[17 cards], [17 cards], [17 cards]]
-      bottomCards, // [3 cards]
-      bottomCardIds: bottomCards.map((c) => c.id),
-      bottomRevealed: false,
-      landlordSeat: null,
-      commonMultiplier: 1,
-      robCount: 0,
-      bombCount: 0,
-      doubleFactors: [1, 1, 1], // 1: 不加倍, 2: 加倍, 4: 超级加倍
-      doubleDecided: [false, false, false],
-
-      // 叫/抢地主队列状态
-      firstBidder,
-      currentTurn: firstBidder,
-      callerSeat: null,
-      highestBidder: null,
-      gaveUpBid: [false, false, false],
-      bidQueue: [(firstBidder + 1) % 3, (firstBidder + 2) % 3],
-      finalCallerRobPending: false,
-      seatActions: [null, null, null], // { kind: 'bid'|'double'|'play'|'pass', label, cards?, handInfo? }
-
-      // 出牌状态
-      lastPlay: null, // { seat, cards, handInfo }
-      playCounts: [0, 0, 0],
-      winnerSeat: null,
-      settlement: null,
-    };
+    room.game = createGameRound(room.modeId, room.roomConfig);
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'DEAL_START',
       roundNumber: room.roundNumber,
-      firstBidder,
+      firstBidder: room.game.firstBidder,
     });
 
-    this.setPhaseTimer(room, BID_TIMEOUT_SEC, () => {
-      this.handleBid(room.seats[room.game.currentTurn]?.token, false, true);
-    });
-
+    this.armBidTimer(room);
     this.broadcastRoomState(room);
     this.broadcastLobbyRooms();
   }
 
   /**
-   * 叫地主 / 抢地主处理
-   * wantLandlord: boolean (true = 叫地主/抢地主, false = 不叫/不抢)
+   * 玩家叫抢操作（bidMode === 'rob'）：want = true(叫地主/抢地主) | false(不叫/不抢)
    */
-  handleBid(token, wantLandlord, isTimeout = false) {
-    const room = this.getRoomByToken(token);
-    if (!room || room.phase !== 'BIDDING' || !room.game) return { error: '不在叫地主阶段' };
-
+  handleBidRob(userId, want, isTimeout = false) {
+    const room = this.getRoomByUserId(userId);
+    if (!room || room.phase !== 'BIDDING' || !room.game) {
+      return { error: '当前不在叫抢阶段' };
+    }
     const g = room.game;
-    const seat = room.seats.findIndex((s) => s && s.token === token);
-    if (seat === -1 || seat !== g.currentTurn) return { error: '还没轮到你操作' };
-
-    this.clearRoomTimer(room);
-
-    const isCallingPhase = g.callerSeat === null;
-    let actionLabel = '';
-
-    if (isCallingPhase) {
-      if (wantLandlord) {
-        g.callerSeat = seat;
-        g.highestBidder = seat;
-        actionLabel = '叫地主';
-        // 筛选还没“不叫”过的其他玩家进入抢地主队列
-        const remainingToAsk = [];
-        for (let offset = 1; offset <= 2; offset++) {
-          const s = (seat + offset) % 3;
-          if (!g.gaveUpBid[s]) remainingToAsk.push(s);
-        }
-        g.bidQueue = remainingToAsk;
-        g.finalCallerRobPending = false;
-      } else {
-        g.gaveUpBid[seat] = true;
-        actionLabel = '不叫';
-      }
-    } else {
-      // 抢地主阶段
-      if (wantLandlord) {
-        g.robCount += 1;
-        g.commonMultiplier *= 2;
-        g.highestBidder = seat;
-        actionLabel = '抢地主';
-      } else {
-        g.gaveUpBid[seat] = true;
-        actionLabel = '不抢';
-      }
+    if (g.bidMode !== 'rob') {
+      return { error: '当前房间为叫分模式' };
     }
 
-    g.seatActions[seat] = {
-      kind: 'bid',
-      want: Boolean(wantLandlord),
-      isCallingPhase,
-      label: actionLabel,
-    };
+    const seat = room.seats.findIndex((s) => s && s.userId === userId);
+    if (seat === -1) return { error: '未在座位上' };
+
+    const res = applyRobBid(g, seat, Boolean(want));
+    if (res.error) return res;
+
+    this.clearRoomTimer(room);
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'BID_ACTION',
       seat,
-      want: Boolean(wantLandlord),
-      isCallingPhase,
-      label: actionLabel,
-      commonMultiplier: g.commonMultiplier,
+      want: Boolean(want),
+      score: want ? 1 : 0,
+      highestBid: g.highestBid,
+      label: res.label,
       isTimeout,
     });
 
-    // 推进队列判断下一步
-    if (g.callerSeat === null) {
-      // 至今无人叫地主
-      if (g.bidQueue.length > 0) {
-        g.currentTurn = g.bidQueue.shift();
-        this.armBidTimer(room);
-        this.broadcastRoomState(room);
-        return { ok: true };
-      } else {
-        // 3人全都不叫！
-        if (room.redealCount < 2) {
-          room.redealCount += 1;
-          this.io.to(room.roomId).emit('system_toast', {
-            text: `无人叫地主，重新洗牌发牌（第 ${room.redealCount} 次）`,
-          });
-          this.broadcastRoomState(room);
-          room.timer = setTimeout(() => this.startNewDeal(room), 1600);
-          return { ok: true };
-        } else {
-          // 连续流局达到上限，直接指定首叫者为地主
-          this.finalizeLandlord(room, g.firstBidder);
-          return { ok: true };
-        }
-      }
-    } else {
-      // 已有人叫地主，检查抢地主队列
-      if (g.bidQueue.length > 0) {
-        g.currentTurn = g.bidQueue.shift();
-        this.armBidTimer(room);
-        this.broadcastRoomState(room);
-        return { ok: true };
-      }
-
-      // 队列已空：如果最高抢地主者不是最初叫地主者，且最初叫地主者还没获得最后反抢机会
-      if (g.highestBidder !== g.callerSeat && !g.finalCallerRobPending && seat !== g.callerSeat) {
-        g.finalCallerRobPending = true;
-        g.currentTurn = g.callerSeat;
-        this.armBidTimer(room);
-        this.broadcastRoomState(room);
-        return { ok: true };
-      }
-
-      // 地主归属尘埃落定！
-      this.finalizeLandlord(room, g.highestBidder);
+    if (res.outcome === 'NEXT_BIDDER') {
+      this.armBidTimer(room);
+      this.broadcastRoomState(room);
       return { ok: true };
     }
+
+    if (res.outcome === 'LANDLORD_DECIDED') {
+      this.finalizeLandlord(room, res.landlordSeat, res.bidScore);
+      return { ok: true };
+    }
+
+    if (room.redealCount < 2) {
+      room.redealCount += 1;
+      this.io.to(room.roomId).emit('system_toast', {
+        text: `三人均不叫地主，重新洗牌发牌（第 ${room.redealCount} 次）`,
+      });
+      this.broadcastRoomState(room);
+      room.timer = setTimeout(() => this.startNewDeal(room), 1500);
+      return { ok: true };
+    }
+
+    this.finalizeLandlord(room, g.firstBidder, 1);
+    return { ok: true };
+  }
+
+  /**
+   * 玩家叫分：score 为 0 (不叫) | 1 | 2 | 3
+   */
+  handleBidScore(userId, score, isTimeout = false) {
+    const room = this.getRoomByUserId(userId);
+    if (!room || room.phase !== 'BIDDING' || !room.game) {
+      return { error: '当前不在叫分阶段' };
+    }
+
+    const g = room.game;
+    const seat = room.seats.findIndex((s) => s && s.userId === userId);
+    if (seat === -1) return { error: '未在座位上' };
+
+    const res = applyBidScore(g, seat, score);
+    if (res.error) return res;
+
+    this.clearRoomTimer(room);
+
+    this.io.to(room.roomId).emit('game_event', {
+      type: 'BID_ACTION',
+      seat,
+      score: Number(score),
+      highestBid: g.highestBid,
+      label: res.label,
+      isTimeout,
+    });
+
+    if (res.outcome === 'NEXT_BIDDER') {
+      this.armBidTimer(room);
+      this.broadcastRoomState(room);
+      return { ok: true };
+    }
+
+    if (res.outcome === 'LANDLORD_DECIDED') {
+      this.finalizeLandlord(room, res.landlordSeat, res.bidScore);
+      return { ok: true };
+    }
+
+    // 3 人全部“不叫”
+    if (room.redealCount < 2) {
+      room.redealCount += 1;
+      this.io.to(room.roomId).emit('system_toast', {
+        text: `三人均不叫分，重新洗牌发牌（第 ${room.redealCount} 次）`,
+      });
+      this.broadcastRoomState(room);
+      room.timer = setTimeout(() => this.startNewDeal(room), 1500);
+      return { ok: true };
+    }
+
+    // 连续第 3 次无人叫分，由首叫玩家以 1 分成为地主
+    this.finalizeLandlord(room, g.firstBidder, 1);
+    return { ok: true };
   }
 
   armBidTimer(room) {
     this.setPhaseTimer(room, BID_TIMEOUT_SEC, () => {
       const currentSeat = room.game?.currentTurn;
-      const tok = room.seats[currentSeat]?.token;
-      if (tok) this.handleBid(tok, false, true);
+      const uid = room.seats[currentSeat]?.userId;
+      if (!uid || !room.game) return;
+      if (room.game.bidMode === 'rob') {
+        this.handleBidRob(uid, false, true);
+      } else {
+        this.handleBidScore(uid, 0, true);
+      }
     });
+
+    const curSeat = room.game?.currentTurn;
+    const player = room.seats[curSeat];
+    if (player && player.isBot) {
+      setTimeout(() => {
+        if (
+          room.phase === 'BIDDING' &&
+          room.game &&
+          room.game.currentTurn === curSeat &&
+          room.seats[curSeat]?.isBot
+        ) {
+          if (room.game.bidMode === 'rob') {
+            const want = decideBotRob(room.game.hands[curSeat], room.game.callerSeat === null);
+            this.handleBidRob(player.userId, want, false);
+          } else {
+            const score = decideBotBidScore(room.game.hands[curSeat], room.game.highestBid);
+            this.handleBidScore(player.userId, score, false);
+          }
+        }
+      }, BOT_ACTION_DELAY_MS);
+    }
   }
 
-  finalizeLandlord(room, landlordSeat) {
+  finalizeLandlord(room, landlordSeat, bidScore) {
     const g = room.game;
-    g.landlordSeat = landlordSeat;
-    g.bottomRevealed = true;
-    g.hands[landlordSeat] = sortCardsDesc([...g.hands[landlordSeat], ...g.bottomCards]);
-    g.currentTurn = null;
-    g.seatActions = [null, null, null];
-
+    assignLandlord(g, landlordSeat, bidScore);
     room.phase = 'DOUBLING';
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'LANDLORD_DECIDED',
       landlordSeat,
+      bidScore,
       bottomCards: g.bottomCards,
-      commonMultiplier: g.commonMultiplier,
     });
 
     this.setPhaseTimer(room, DOUBLE_TIMEOUT_SEC, () => {
       if (room.phase !== 'DOUBLING' || !room.game) return;
       for (let s = 0; s < 3; s++) {
         if (!room.game.doubleDecided[s]) {
-          room.game.doubleDecided[s] = true;
-          room.game.doubleFactors[s] = 1;
-          room.game.seatActions[s] = { kind: 'double', factor: 1, label: '不加倍' };
+          applyDoubleChoice(room.game, s, 1);
         }
       }
       this.enterPlayingPhase(room);
     });
 
+    // 机器人自动选择加倍 / 不加倍
+    room.seats.forEach((p, s) => {
+      if (!p || !p.isBot) return;
+      setTimeout(() => {
+        if (room.phase === 'DOUBLING' && room.game && !room.game.doubleDecided[s]) {
+          const factor = decideBotDouble(room.game.hands[s], s === room.game.landlordSeat);
+          this.handleDouble(p.userId, factor);
+        }
+      }, 650 + s * 220);
+    });
+
     this.broadcastRoomState(room);
   }
 
-  /**
-   * 加倍选择 factor: 1 (不加倍) | 2 (加倍) | 4 (超级加倍)
-   */
-  handleDouble(token, factor) {
-    const room = this.getRoomByToken(token);
+  handleDouble(userId, factor) {
+    const room = this.getRoomByUserId(userId);
     if (!room || room.phase !== 'DOUBLING' || !room.game) return { error: '不在加倍阶段' };
 
     const g = room.game;
-    const seat = room.seats.findIndex((s) => s && s.token === token);
+    const seat = room.seats.findIndex((s) => s && s.userId === userId);
     if (seat === -1) return { error: '无效座位' };
-    if (g.doubleDecided[seat]) return { error: '你已做出选择' };
 
-    const validFactor = factor === 4 ? 4 : factor === 2 ? 2 : 1;
-    const label = validFactor === 4 ? '超级加倍' : validFactor === 2 ? '加倍' : '不加倍';
-
-    g.doubleDecided[seat] = true;
-    g.doubleFactors[seat] = validFactor;
-    g.seatActions[seat] = { kind: 'double', factor: validFactor, label };
+    const res = applyDoubleChoice(g, seat, factor);
+    if (res.error) return res;
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'DOUBLE_ACTION',
       seat,
-      factor: validFactor,
-      label,
+      factor: res.validFactor,
+      label: res.label,
     });
 
-    if (g.doubleDecided.every(Boolean)) {
+    if (res.allDecided) {
       this.clearRoomTimer(room);
       setTimeout(() => {
         if (room.phase === 'DOUBLING') this.enterPlayingPhase(room);
@@ -585,7 +778,23 @@ export class RoomManager {
       this.autoActForSeat(room, currentSeat, true);
     });
 
-    if (player && player.hosted) {
+    if (player && player.isBot) {
+      setTimeout(() => {
+        if (
+          room.phase === 'PLAYING' &&
+          room.game &&
+          room.game.currentTurn === currentSeat &&
+          room.seats[currentSeat]?.isBot
+        ) {
+          const decision = decideBotPlay(room.game, currentSeat);
+          if (decision.action === 'play') {
+            this.handlePlayCards(player.userId, decision.cardIds, false);
+          } else {
+            this.handlePassTurn(player.userId, false);
+          }
+        }
+      }, BOT_ACTION_DELAY_MS);
+    } else if (player && player.hosted) {
       this.scheduleHostedPlay(room, currentSeat);
     }
   }
@@ -605,155 +814,63 @@ export class RoomManager {
 
   autoActForSeat(room, seat, isTimeout) {
     if (room.phase !== 'PLAYING' || !room.game || room.game.currentTurn !== seat) return;
-    const g = room.game;
-    const token = room.seats[seat]?.token;
-    if (!token) return;
+    const player = room.seats[seat];
+    if (!player) return;
 
-    const mustLead = !g.lastPlay || g.lastPlay.seat === seat;
-    const hand = g.hands[seat];
-
-    if (mustLead) {
-      const hints = findHintHands(hand, null);
-      const chosen = hints.length > 0 ? hints[0] : [hand[hand.length - 1]];
-      this.handlePlayCards(token, chosen.map((c) => c.id), isTimeout);
+    const decision = decideAutoPlay(room.game, seat, Boolean(player.hosted), isTimeout);
+    if (decision.action === 'play') {
+      this.handlePlayCards(player.userId, decision.cardIds, isTimeout);
     } else {
-      // 若是主动托管，有非炸弹顺手能管的牌就帮出，纯超时则默认“不出”避免乱拆朋友好牌
-      const player = room.seats[seat];
-      if (player?.hosted && !isTimeout) {
-        const hints = findHintHands(hand, g.lastPlay.handInfo);
-        const safeHint = hints.find((combo) => {
-          const info = analyzeHand(combo, g.lastPlay.handInfo);
-          return info && info.type !== HAND_TYPES.BOMB && info.type !== HAND_TYPES.ROCKET;
-        });
-        if (safeHint) {
-          this.handlePlayCards(token, safeHint.map((c) => c.id), false);
-          return;
-        }
-      }
-      this.handlePassTurn(token, isTimeout);
+      this.handlePassTurn(player.userId, isTimeout);
     }
   }
 
-  /**
-   * 玩家出牌
-   */
-  handlePlayCards(token, cardIds, isAuto = false) {
-    const room = this.getRoomByToken(token);
+  handlePlayCards(userId, cardIds, isAuto = false) {
+    const room = this.getRoomByUserId(userId);
     if (!room || room.phase !== 'PLAYING' || !room.game) return { error: '当前不在出牌阶段' };
 
     const g = room.game;
-    const seat = room.seats.findIndex((s) => s && s.token === token);
-    if (seat === -1 || seat !== g.currentTurn) return { error: '还没轮到你出牌' };
-    if (!Array.isArray(cardIds) || cardIds.length === 0) return { error: '请先选择要出的牌' };
+    const seat = room.seats.findIndex((s) => s && s.userId === userId);
+    if (seat === -1) return { error: '未在座位上' };
 
-    // 校验所有牌都在该玩家手牌中且不重复
-    const uniqueIds = [...new Set(cardIds.map(Number))];
-    if (uniqueIds.length !== cardIds.length) return { error: '选牌数据异常' };
+    const res = applyPlayCards(g, seat, cardIds);
+    if (res.error) return res;
 
-    const hand = g.hands[seat];
-    const handMap = new Map(hand.map((c) => [c.id, c]));
-    const selectedCards = [];
-    for (const id of uniqueIds) {
-      const card = handMap.get(id);
-      if (!card) return { error: '所选扑克不在你的手牌中' };
-      selectedCards.push(card);
-    }
-
-    const mustLead = !g.lastPlay || g.lastPlay.seat === seat;
-    const targetHand = mustLead ? null : g.lastPlay.handInfo;
-
-    const handInfo = analyzeHand(selectedCards, targetHand);
-    if (!handInfo) {
-      return { error: '所选牌不符合斗地主牌型规则' };
-    }
-
-    if (targetHand && !canHandBeat(handInfo, targetHand)) {
-      return { error: '所选的牌管不住上家的牌' };
-    }
-
-    // 合法出牌！
     this.clearRoomTimer(room);
-
-    if (mustLead) {
-      // 新一轮领出时清空桌面旧提示
-      g.seatActions = [null, null, null];
-    }
-
-    // 从手牌扣除
-    const removeSet = new Set(uniqueIds);
-    g.hands[seat] = hand.filter((c) => !removeSet.has(c.id));
-    g.playCounts[seat] += 1;
-
-    const orderedDisplayCards = sortPlayedCardsForDisplay(selectedCards, handInfo);
-    g.lastPlay = {
-      seat,
-      cards: orderedDisplayCards,
-      handInfo,
-    };
-
-    g.seatActions[seat] = {
-      kind: 'play',
-      cards: orderedDisplayCards,
-      handInfo,
-    };
-
-    // 炸弹 / 王炸翻倍
-    if (handInfo.type === HAND_TYPES.BOMB || handInfo.type === HAND_TYPES.ROCKET) {
-      g.bombCount += 1;
-      g.commonMultiplier *= 2;
-    }
-
-    const remainingCount = g.hands[seat].length;
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'CARDS_PLAYED',
       seat,
-      cards: orderedDisplayCards,
-      handInfo,
-      commonMultiplier: g.commonMultiplier,
-      remainingCount,
-      alertCount: remainingCount === 1 || remainingCount === 2 ? remainingCount : 0,
+      cards: res.orderedDisplayCards,
+      handInfo: res.handInfo,
+      eventMultiplier: g.eventMultiplier,
+      remainingCount: res.remainingCount,
+      alertCount: res.remainingCount === 1 || res.remainingCount === 2 ? res.remainingCount : 0,
       isAuto,
     });
 
-    // 判断是否出完获胜！
-    if (remainingCount === 0) {
+    if (res.isWin) {
       this.finishRound(room, seat);
       return { ok: true };
     }
-
-    // 轮到下一家
-    g.currentTurn = (seat + 1) % 3;
-    // 下一家准备思考时清掉下一家自己上一轮残留在桌面的旧牌/不出标记
-    g.seatActions[g.currentTurn] = null;
 
     this.armPlayTimer(room);
     this.broadcastRoomState(room);
     return { ok: true };
   }
 
-  /**
-   * 玩家选择“不出 / 要不起”
-   */
-  handlePassTurn(token, isAuto = false) {
-    const room = this.getRoomByToken(token);
+  handlePassTurn(userId, isAuto = false) {
+    const room = this.getRoomByUserId(userId);
     if (!room || room.phase !== 'PLAYING' || !room.game) return { error: '当前不在出牌阶段' };
 
     const g = room.game;
-    const seat = room.seats.findIndex((s) => s && s.token === token);
-    if (seat === -1 || seat !== g.currentTurn) return { error: '还没轮到你操作' };
+    const seat = room.seats.findIndex((s) => s && s.userId === userId);
+    if (seat === -1) return { error: '未在座位上' };
 
-    const mustLead = !g.lastPlay || g.lastPlay.seat === seat;
-    if (mustLead) {
-      return { error: '当前由你首先出牌，不能选择“不出”' };
-    }
+    const res = applyPassTurn(g, seat);
+    if (res.error) return res;
 
     this.clearRoomTimer(room);
-
-    g.seatActions[seat] = {
-      kind: 'pass',
-      label: '不出',
-    };
 
     this.io.to(room.roomId).emit('game_event', {
       type: 'PASS_TURN',
@@ -761,101 +878,102 @@ export class RoomManager {
       isAuto,
     });
 
-    g.currentTurn = (seat + 1) % 3;
-
-    // 如果回到刚才出牌的最大玩家，开启新一轮自由出牌
-    if (g.lastPlay && g.currentTurn === g.lastPlay.seat) {
-      g.lastPlay = null;
-      g.seatActions = [null, null, null];
-    } else {
-      g.seatActions[g.currentTurn] = null;
-    }
-
     this.armPlayTimer(room);
     this.broadcastRoomState(room);
     return { ok: true };
   }
 
   /**
-   * 对局结束与春天/反春、欢乐豆结算
+   * 结算本局并将每场最终分数持久化到三位玩家的注册账号战绩中
    */
   finishRound(room, winnerSeat) {
     this.clearRoomTimer(room);
     const g = room.game;
     room.phase = 'SETTLEMENT';
-    g.winnerSeat = winnerSeat;
-    g.currentTurn = null;
 
-    const landlordSeat = g.landlordSeat;
-    const landlordWon = winnerSeat === landlordSeat;
-    const farmerSeats = [0, 1, 2].filter((s) => s !== landlordSeat);
+    const scoreResult = computeRoundScores(g, winnerSeat);
+    const modeMeta = GAME_MODES[room.modeId] || GAME_MODES[DEFAULT_MODE_ID];
 
-    // 春天：地主赢且两个农民均出牌0次
-    const isSpring = landlordWon && farmerSeats.every((s) => g.playCounts[s] === 0);
-    // 反春：农民赢且地主只出过第1手牌
-    const isAntiSpring = !landlordWon && g.playCounts[landlordSeat] === 1;
+    const seatResults = room.seats.map((p, idx) => {
+      const isLandlord = idx === scoreResult.landlordSeat;
+      const isWinner = isLandlord ? scoreResult.landlordWon : !scoreResult.landlordWon;
+      return {
+        userId: p.userId,
+        nickname: p.nickname,
+        avatar: p.avatar,
+        seat: idx,
+        isLandlord,
+        isWinner,
+        doubleFactor: g.doubleFactors[idx],
+        effectiveMultiplier: scoreResult.effectiveMultipliers[idx],
+        delta: scoreResult.deltas[idx],
+      };
+    });
 
-    if (isSpring || isAntiSpring) {
-      g.commonMultiplier *= 2;
-    }
+    const { matchRecord, playersRecord } = this.userStore.recordMatch({
+      roomId: room.roomId,
+      roundNumber: room.roundNumber,
+      modeId: room.modeId,
+      modeName: modeMeta.name,
+      bidScore: scoreResult.bidScore,
+      eventMultiplier: scoreResult.eventMultiplier,
+      bombCount: scoreResult.bombCount,
+      isSpring: scoreResult.isSpring,
+      isAntiSpring: scoreResult.isAntiSpring,
+      landlordSeat: scoreResult.landlordSeat,
+      landlordWon: scoreResult.landlordWon,
+      seatResults,
+    });
 
-    const deltas = [0, 0, 0];
-    const effectiveMultipliers = [0, 0, 0];
-    const landlordDouble = g.doubleFactors[landlordSeat] || 1;
-
-    let landlordTotalDelta = 0;
-    for (const fSeat of farmerSeats) {
-      const farmerDouble = g.doubleFactors[fSeat] || 1;
-      const effMult = g.commonMultiplier * landlordDouble * farmerDouble;
-      effectiveMultipliers[fSeat] = effMult;
-      const amount = room.baseScore * effMult;
-      const farmerDelta = landlordWon ? -amount : amount;
-      deltas[fSeat] = farmerDelta;
-      landlordTotalDelta -= farmerDelta;
-    }
-    deltas[landlordSeat] = landlordTotalDelta;
-    effectiveMultipliers[landlordSeat] =
-      effectiveMultipliers[farmerSeats[0]] + effectiveMultipliers[farmerSeats[1]];
-
-    const reliefs = [false, false, false];
+    // 同步房间内每位玩家的最新总积分与胜负场次
     const details = room.seats.map((p, idx) => {
-      const isWinner = idx === landlordSeat ? landlordWon : !landlordWon;
-      p.coins += deltas[idx];
-      if (isWinner) p.winCount += 1;
+      const rec = playersRecord[idx];
+      p.score = rec.scoreAfter;
+      if (rec.isWinner) p.winCount += 1;
       else p.loseCount += 1;
       p.hosted = false;
-      p.ready = false;
-
-      if (p.coins < RELIEF_THRESHOLD) {
-        p.coins += RELIEF_AMOUNT;
-        reliefs[idx] = true;
-      }
+      p.ready = Boolean(p.isBot); // 机器人结算后保持自动准备，方便房主直接点“再来一局”
 
       return {
         seat: idx,
+        userId: p.userId,
+        username: p.username,
         nickname: p.nickname,
         avatar: p.avatar,
-        isLandlord: idx === landlordSeat,
-        isWinner,
-        doubleFactor: g.doubleFactors[idx],
-        effectiveMultiplier: effectiveMultipliers[idx],
-        delta: deltas[idx],
-        coinsAfter: p.coins,
-        reliefGranted: reliefs[idx],
+        isLandlord: rec.isLandlord,
+        isWinner: rec.isWinner,
+        doubleFactor: rec.doubleFactor,
+        effectiveMultiplier: rec.effectiveMultiplier,
+        delta: rec.delta,
+        scoreBefore: rec.scoreBefore,
+        scoreAfter: rec.scoreAfter, // 本场结束后的最终分数
         remainingCards: g.hands[idx],
       };
     });
 
+    const maxRounds = room.roomConfig.maxRounds || 0;
+    const seriesComplete = maxRounds > 0 && room.roundNumber >= maxRounds;
+    room.seriesComplete = seriesComplete;
+
     g.settlement = {
+      matchId: matchRecord.matchId,
+      modeId: room.modeId,
+      modeName: modeMeta.name,
+      roundNumber: room.roundNumber,
+      maxRounds,
+      seriesComplete,
+      bidMode: scoreResult.bidMode,
+      robCount: scoreResult.robCount,
+      maxScore: scoreResult.maxScore,
+      capped: scoreResult.capped,
       winnerSeat,
-      landlordSeat,
-      landlordWon,
-      isSpring,
-      isAntiSpring,
-      baseScore: room.baseScore,
-      robCount: g.robCount,
-      bombCount: g.bombCount,
-      commonMultiplier: g.commonMultiplier,
+      landlordSeat: scoreResult.landlordSeat,
+      landlordWon: scoreResult.landlordWon,
+      isSpring: scoreResult.isSpring,
+      isAntiSpring: scoreResult.isAntiSpring,
+      bidScore: scoreResult.bidScore,
+      bombCount: scoreResult.bombCount,
+      eventMultiplier: scoreResult.eventMultiplier,
       details,
     };
 
@@ -868,12 +986,12 @@ export class RoomManager {
     this.broadcastLobbyRooms();
   }
 
-  /* ==================== 聊天、快捷语音与互动道具 ==================== */
+  /* ==================== 牌桌聊天、快捷语音与互动道具 ==================== */
 
-  handleQuickVoice(token, voiceId) {
-    const room = this.getRoomByToken(token);
+  handleQuickVoice(userId, voiceId) {
+    const room = this.getRoomByUserId(userId);
     if (!room) return { error: '未在房间中' };
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '无效玩家' };
 
     const now = Date.now();
@@ -893,10 +1011,10 @@ export class RoomManager {
     return { ok: true };
   }
 
-  handleEmoji(token, emoji) {
-    const room = this.getRoomByToken(token);
+  handleEmoji(userId, emoji) {
+    const room = this.getRoomByUserId(userId);
     if (!room) return { error: '未在房间中' };
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '无效玩家' };
 
     const safeEmoji = String(emoji || '😄').slice(0, 8);
@@ -908,10 +1026,10 @@ export class RoomManager {
     return { ok: true };
   }
 
-  handleThrowProp(token, targetSeat, propId) {
-    const room = this.getRoomByToken(token);
+  handleThrowProp(userId, targetSeat, propId) {
+    const room = this.getRoomByUserId(userId);
     if (!room) return { error: '未在房间中' };
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '无效玩家' };
 
     const tSeat = Number(targetSeat);
@@ -929,10 +1047,10 @@ export class RoomManager {
     return { ok: true };
   }
 
-  handleChatMessage(token, text) {
-    const room = this.getRoomByToken(token);
+  handleChatMessage(userId, text) {
+    const room = this.getRoomByUserId(userId);
     if (!room) return { error: '未在房间中' };
-    const player = room.seats.find((s) => s && s.token === token);
+    const player = room.seats.find((s) => s && s.userId === userId);
     if (!player) return { error: '无效玩家' };
 
     const cleanText = String(text || '').trim().slice(0, 120);
@@ -956,8 +1074,8 @@ export class RoomManager {
 
   /* ==================== 状态序列化与计时器工具 ==================== */
 
-  getRoomByToken(token) {
-    const roomId = this.tokenToRoom.get(token);
+  getRoomByUserId(userId) {
+    const roomId = this.userIdToRoom.get(userId);
     return roomId ? this.rooms.get(roomId) : null;
   }
 
@@ -985,48 +1103,44 @@ export class RoomManager {
   buildStateForSeat(room, viewerSeat) {
     const g = room.game;
     const isSettlement = room.phase === 'SETTLEMENT';
+    const modeMeta = GAME_MODES[room.modeId] || GAME_MODES[DEFAULT_MODE_ID];
 
     const seatsView = room.seats.map((p, idx) => {
       if (!p) return null;
       return {
         seat: idx,
+        userId: p.userId,
+        username: p.username,
         nickname: p.nickname,
         avatar: p.avatar,
-        coins: p.coins,
+        score: p.score,
         ready: p.ready,
         online: p.online,
         hosted: p.hosted,
-        isOwner: p.token === room.ownerToken,
+        isBot: Boolean(p.isBot),
+        isOwner: p.userId === room.ownerUserId,
         winCount: p.winCount,
         loseCount: p.loseCount,
         cardCount: g ? g.hands[idx].length : 0,
         revealedCards: isSettlement && g ? g.hands[idx] : null,
         isLandlord: g ? g.landlordSeat === idx : false,
+        bidValue: g ? g.seatBids[idx] : null,
         doubleFactor: g ? g.doubleFactors[idx] : 1,
         doubleDecided: g ? g.doubleDecided[idx] : false,
         action: g ? g.seatActions[idx] : null,
       };
     });
 
-    let myPersonalMultiplier = g ? g.commonMultiplier : 1;
-    if (g && g.landlordSeat !== null && viewerSeat !== -1) {
-      if (viewerSeat === g.landlordSeat) {
-        const fSeats = [0, 1, 2].filter((s) => s !== g.landlordSeat);
-        myPersonalMultiplier =
-          g.commonMultiplier *
-          g.doubleFactors[g.landlordSeat] *
-          (g.doubleFactors[fSeats[0]] + g.doubleFactors[fSeats[1]]);
-      } else {
-        myPersonalMultiplier =
-          g.commonMultiplier * g.doubleFactors[g.landlordSeat] * g.doubleFactors[viewerSeat];
-      }
-    }
+    const myPersonalMultiplier = g ? getPersonalMultiplier(g, viewerSeat) : 1;
 
     return {
       roomId: room.roomId,
       roomName: room.roomName,
+      modeId: room.modeId,
+      modeName: modeMeta.name,
+      roomConfig: room.roomConfig,
+      seriesComplete: Boolean(room.seriesComplete),
       phase: room.phase,
-      baseScore: room.baseScore,
       roundNumber: room.roundNumber,
       mySeat: viewerSeat,
       deadline: room.deadline,
@@ -1040,12 +1154,16 @@ export class RoomManager {
             bottomCardIds: g.bottomRevealed ? g.bottomCardIds : [],
             bottomRevealed: g.bottomRevealed,
             landlordSeat: g.landlordSeat,
-            commonMultiplier: g.commonMultiplier,
+            bidMode: g.bidMode,
+            isCallingPhase: g.callerSeat === null,
+            robCount: g.robCount || 0,
+            maxScore: g.maxScore || 0,
+            highestBid: g.highestBid,
+            bidScore: g.bidScore,
+            eventMultiplier: g.eventMultiplier,
             myPersonalMultiplier,
-            robCount: g.robCount,
             bombCount: g.bombCount,
             currentTurn: g.currentTurn,
-            isCallingPhase: g.callerSeat === null,
             mustLead: !g.lastPlay || g.lastPlay.seat === g.currentTurn,
             lastPlay: g.lastPlay,
             settlement: g.settlement,

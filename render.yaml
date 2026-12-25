@@ -1,8 +1,0 @@
-services:
-  - type: web
-    name: jj-doudizhu
-    runtime: node
-    plan: free
-    buildCommand: npm install --omit=dev
-    startCommand: npm start
-    healthCheckPath: /api/health

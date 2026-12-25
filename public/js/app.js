@@ -1,43 +1,35 @@
 // public/js/app.js
+// 前端大厅房间管理与牌桌实时对局交互主模块（1/2/3分叫地主、滑动选牌、实时聊天与结算展示）
+
 import {
   analyzeHand,
   canHandBeat,
   findHintHands,
+  BID_SCORES,
+  QUICK_VOICES,
+  DEFAULT_MODE_ID,
 } from '/shared/doudizhu.js';
 import { sound } from './audio.js';
 import { vfx } from './vfx.js';
+import {
+  initAuthAndRecordsUI,
+  renderUserProfileCard,
+  escapeHtml,
+  formatScoreSigned,
+} from './authAndRecords.js';
 
-const AVATARS = ['😎', '🤠', '🦊', '🐼', '🐯', '🦁', '🐸', '🐵', '👑', '🥷', '🧙', '🐱'];
 const EMOJIS = ['😂', '😎', '😡', '😭', '🥳', '🤔', '😱', '🙏', '💪', '👻', '🤡', '🔥'];
-const DEFAULT_NAMES = ['牌桌小霸王', '欢乐赌神', '至尊雀圣', '王炸选手', '顺风顺水', '明牌高手'];
-
-const DEFAULT_VOICES = [
-  { id: 'v1', text: '快点啊，我等得花儿都谢了！' },
-  { id: 'v2', text: '你的牌打得也太好了！' },
-  { id: 'v3', text: '合作愉快！' },
-  { id: 'v4', text: '不要走，决战到天亮！' },
-  { id: 'v5', text: '你是MM还是GG啊？' },
-  { id: 'v6', text: '不好意思，刚才卡了一下！' },
-  { id: 'v7', text: '这把牌太顺了，稳赢！' },
-  { id: 'v8', text: '手下留情，给条活路吧！' },
-];
-
-// 会话标识保存在 sessionStorage：同标签页刷新无缝断线重连，同一台电脑开3个标签页即可模拟3人测试！
-function getOrCreateToken() {
-  let tok = sessionStorage.getItem('ddz_player_token');
-  if (!tok) {
-    tok = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    sessionStorage.setItem('ddz_player_token', tok);
-  }
-  return tok;
-}
 
 const state = {
-  token: getOrCreateToken(),
-  nickname:
-    localStorage.getItem('ddz_nickname') ||
-    `${DEFAULT_NAMES[Math.floor(Math.random() * DEFAULT_NAMES.length)]}${Math.floor(10 + Math.random() * 89)}`,
-  avatar: localStorage.getItem('ddz_avatar') || AVATARS[0],
+  authToken: localStorage.getItem('ddz_auth_token') || '',
+  user: null,
+  modes: [{ id: 'classic', name: '经典叫分', description: '随机洗牌 · 1/2/3分叫地主' }],
+  selectedModeId: DEFAULT_MODE_ID,
+  roomConfig: {
+    bidMode: 'score',
+    maxRounds: 6,
+    maxScore: 32,
+  },
   pendingInviteRoom: new URLSearchParams(window.location.search).get('room') || '',
   roomState: null,
   selectedCardIds: new Set(),
@@ -50,15 +42,12 @@ const state = {
   unreadChatCount: 0,
   peekingTable: false,
   propTargetSeat: null,
+  lanIp: '',
   bubbleTimers: {},
   emojiTimers: {},
 };
 
-const socket = window.location.hostname.includes('pinggy')
-  ? window.io({ extraHeaders: { 'X-Pinggy-No-Screen': '1' } })
-  : window.io();
-
-/* ==================== 工具函数 ==================== */
+const socket = window.io();
 
 function $(id) {
   return document.getElementById(id);
@@ -71,12 +60,9 @@ function showToast(text) {
   el.className = 'toast-msg';
   el.textContent = text;
   container.appendChild(el);
-  setTimeout(() => el.remove(), 2600);
+  setTimeout(() => el.remove(), 2800);
 }
 
-/**
- * 兼容 HTTP 云服务器 IP 与 HTTPS 域名的通用剪贴板复制
- */
 async function copyTextSafe(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try {
@@ -103,30 +89,11 @@ async function copyTextSafe(text) {
   return ok;
 }
 
-async function getInviteUrl(roomId) {
-  const host = window.location.hostname;
-  const isLocal =
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.startsWith('192.168.') ||
-    host.startsWith('10.') ||
-    host.startsWith('172.');
-
-  if (isLocal) {
-    try {
-      const resp = await fetch(`/public-url.json?t=${Date.now()}`, { cache: 'no-store' });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data?.publicOrigin) {
-          return `${data.publicOrigin.replace(/\/$/, '')}/?room=${roomId}`;
-        }
-      }
-    } catch {
-      // 未配置公网穿透地址时回退当前地址
-    }
-  }
-
+function getInviteUrl(roomId) {
   const url = new URL(window.location.href);
+  if ((url.hostname === 'localhost' || url.hostname === '127.0.0.1') && state.lanIp) {
+    url.hostname = state.lanIp;
+  }
   url.search = `?room=${roomId}`;
   return url.toString();
 }
@@ -141,21 +108,11 @@ function syncUrlRoomParam(roomId) {
   window.history.replaceState({}, '', url.toString());
 }
 
-function saveProfile() {
-  const inputVal = $('nickname-input')?.value.trim();
-  if (inputVal) state.nickname = inputVal.slice(0, 14);
-  localStorage.setItem('ddz_nickname', state.nickname);
-  localStorage.setItem('ddz_avatar', state.avatar);
-}
-
 function switchView(viewName) {
   $('lobby-view').classList.toggle('active', viewName === 'lobby');
   $('game-view').classList.toggle('active', viewName === 'game');
 }
 
-/**
- * 将绝对座位号映射为相对于本人的屏幕方位：'bottom' | 'right' (下家) | 'left' (上家)
- */
 function getRelativePos(seat) {
   const mySeat = state.roomState?.mySeat ?? 0;
   if (seat === mySeat) return 'bottom';
@@ -199,49 +156,79 @@ function createPokerCardEl(card, { isTableCard = false, isLandlordCard = false, 
   return el;
 }
 
-/* ==================== 大厅初始化与交互 ==================== */
+/* ==================== 大厅模式选择与房间列表 ==================== */
 
-function initLobbyUI() {
-  $('nickname-input').value = state.nickname;
-  $('selected-avatar-preview').textContent = state.avatar;
+function renderModeSelector() {
+  const listEl = $('mode-selector-list');
+  if (!listEl) return;
+  listEl.innerHTML = '';
 
-  const grid = $('avatar-grid');
-  grid.innerHTML = '';
-  AVATARS.forEach((av) => {
+  state.modes.forEach((m) => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `avatar-choice${av === state.avatar ? ' selected' : ''}`;
-    btn.textContent = av;
+    btn.className = `mode-option-card${m.id === state.selectedModeId ? ' selected' : ''}`;
+    btn.innerHTML = `
+      <div class="mode-opt-name">🃏 ${escapeHtml(m.name)}</div>
+      <div class="mode-opt-desc">${escapeHtml(m.description || '')}</div>
+    `;
     btn.addEventListener('click', () => {
-      sound.unlock();
       sound.playSelectTick();
-      state.avatar = av;
-      $('selected-avatar-preview').textContent = av;
-      saveProfile();
-      grid.querySelectorAll('.avatar-choice').forEach((n) => n.classList.remove('selected'));
-      btn.classList.add('selected');
+      state.selectedModeId = m.id;
+      renderModeSelector();
     });
-    grid.appendChild(btn);
+    listEl.appendChild(btn);
   });
+}
 
-  // 检查是否从邀请链接进入
+function initLobbyUI() {
   if (state.pendingInviteRoom) {
     $('invite-banner').classList.remove('hidden');
     $('invite-room-code').textContent = state.pendingInviteRoom;
     $('join-code-input').value = state.pendingInviteRoom;
   }
 
+  renderModeSelector();
+
+  // 建房规则选择事件
+  document.querySelectorAll('#cfg-bid-mode .config-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sound.playSelectTick();
+      document.querySelectorAll('#cfg-bid-mode .config-chip').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      state.roomConfig.bidMode = btn.dataset.val === 'rob' ? 'rob' : 'score';
+    });
+  });
+
+  $('cfg-max-rounds')?.addEventListener('change', (e) => {
+    state.roomConfig.maxRounds = Number(e.target.value) || 0;
+  });
+
+  $('cfg-max-score')?.addEventListener('change', (e) => {
+    state.roomConfig.maxScore = Number(e.target.value) || 0;
+  });
+
   $('btn-accept-invite').addEventListener('click', () => {
     sound.unlock();
-    joinRoomById(state.pendingInviteRoom);
+    if (state.pendingInviteRoom) joinRoomById(state.pendingInviteRoom);
   });
 
   $('btn-create-room').addEventListener('click', () => {
     sound.unlock();
-    saveProfile();
+    if (!state.authToken) {
+      showToast('请先登录或注册你的唯一账号');
+      return;
+    }
     socket.emit(
       'create_room',
-      { token: state.token, nickname: state.nickname, avatar: state.avatar },
+      {
+        authToken: state.authToken,
+        modeId: state.selectedModeId,
+        roomConfig: {
+          bidMode: state.roomConfig.bidMode,
+          maxRounds: Number($('cfg-max-rounds')?.value ?? state.roomConfig.maxRounds),
+          maxScore: Number($('cfg-max-score')?.value ?? state.roomConfig.maxScore),
+        },
+      },
       (res) => {
         if (res?.reconnectRoomId) {
           joinRoomById(res.reconnectRoomId);
@@ -284,51 +271,68 @@ function initLobbyUI() {
 }
 
 function joinRoomById(roomId) {
-  saveProfile();
-  socket.emit(
-    'join_room',
-    { roomId, token: state.token, nickname: state.nickname, avatar: state.avatar },
-    (res) => {
-      if (res?.reconnectRoomId) {
-        joinRoomById(res.reconnectRoomId);
-        return;
-      }
-      if (res?.error) {
-        showToast(res.error);
-        return;
-      }
-      if (res?.ok) {
-        state.pendingInviteRoom = '';
-        $('invite-banner').classList.add('hidden');
-        syncUrlRoomParam(res.roomId);
-        switchView('game');
+  if (!state.authToken) {
+    showToast('请先在左侧登录或注册唯一账号后再进入牌桌');
+    return;
+  }
+  socket.emit('join_room', { authToken: state.authToken, roomId }, (res) => {
+    if (res?.reconnectRoomId) {
+      joinRoomById(res.reconnectRoomId);
+      return;
+    }
+    if (res?.error) {
+      showToast(res.error);
+      return;
+    }
+    if (res?.ok) {
+      state.pendingInviteRoom = '';
+      $('invite-banner').classList.add('hidden');
+      syncUrlRoomParam(res.roomId);
+      switchView('game');
+      if (res.reconnected) {
+        showToast('✅ 已通过唯一账号重回你的原座位！');
       }
     }
-  );
+  });
 }
 
 function renderLobbyRooms(rooms) {
   const container = $('lobby-rooms-list');
   if (!container) return;
   if (!rooms || rooms.length === 0) {
-    container.innerHTML = `<div class="empty-rooms">暂无公开牌桌，点击左侧「免注册一键开房」创建第一桌吧！</div>`;
+    container.innerHTML = `<div class="empty-rooms">暂无公开牌桌，登录账号后点击左侧「创建新牌桌」开第一局吧！</div>`;
     return;
   }
 
   container.innerHTML = '';
+  const formatRoomCfgShort = (cfg) => {
+    if (!cfg) return '经典叫分';
+    const b = cfg.bidMode === 'rob' ? '叫抢制' : '叫分制';
+    const r = cfg.maxRounds > 0 ? `${cfg.maxRounds}局` : '不限局';
+    const m = cfg.maxScore > 0 ? `${cfg.maxScore}分封顶` : '不封顶';
+    return `${b} · ${r} · ${m}`;
+  };
+
   rooms.forEach((r) => {
     const item = document.createElement('div');
     item.className = 'room-item';
     const avatars = r.players.map((p) => `${p.avatar}${p.nickname}`).join(' · ');
-    const canJoin = r.playerCount < 3 && (r.phase === 'WAITING' || r.phase === 'SETTLEMENT');
+    const isMySeatedRoom = state.user && r.players.some((p) => p.userId === state.user.userId);
+    const canJoin =
+      isMySeatedRoom || (r.playerCount < 3 && (r.phase === 'WAITING' || r.phase === 'SETTLEMENT'));
+
+    const btnText = isMySeatedRoom ? '回到牌桌' : canJoin ? '立即入座' : '对局中';
 
     item.innerHTML = `
       <div>
-        <div class="room-item-title">#${r.roomId} · ${escapeHtml(r.roomName)} (${r.playerCount}/3)</div>
+        <div class="room-item-title">
+          #${r.roomId} · ${escapeHtml(r.roomName)} (${r.playerCount}/3)
+          <span class="room-mode-chip">${escapeHtml(formatRoomCfgShort(r.roomConfig))}</span>
+        </div>
         <div class="room-item-sub">${escapeHtml(avatars)}</div>
       </div>
       <button class="${canJoin ? 'btn-gold btn-sm' : 'btn-ghost-sm'}" ${canJoin ? '' : 'disabled'}>
-        ${canJoin ? '立即入座' : '对局中'}
+        ${btnText}
       </button>
     `;
     const btn = item.querySelector('button');
@@ -342,50 +346,36 @@ function renderLobbyRooms(rooms) {
   });
 }
 
-function escapeHtml(str) {
-  return String(str || '').replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[ch]));
-}
-
 /* ==================== 牌桌交互与滑动选牌 ==================== */
 
 function initTableControls() {
-  // 音频按钮状态同步
   const syncAudioBtns = () => {
     $('btn-toggle-bgm').classList.toggle('active', sound.bgmEnabled);
     $('btn-toggle-bgm').textContent = sound.bgmEnabled ? '🎵 音乐' : '🔇 音乐关';
     $('btn-toggle-sfx').classList.toggle('active', sound.sfxEnabled);
-    $('btn-toggle-sfx').textContent = sound.sfxEnabled ? '🔊 语音音效' : '🔈 音效关';
+    $('btn-toggle-sfx').textContent = sound.sfxEnabled ? '🔊 音效' : '🔈 音效关';
   };
   syncAudioBtns();
 
   $('btn-toggle-bgm').addEventListener('click', () => {
-    sound.unlock();
     sound.setBgmEnabled(!sound.bgmEnabled);
     syncAudioBtns();
   });
 
   $('btn-toggle-sfx').addEventListener('click', () => {
-    sound.unlock();
     sound.setSfxEnabled(!sound.sfxEnabled);
     syncAudioBtns();
   });
 
-  // 复制邀请链接
   const handleCopyInvite = async () => {
     sound.unlock();
     const roomId = state.roomState?.roomId;
     if (!roomId) return;
-    const url = await getInviteUrl(roomId);
-    const shareText = `快来一起斗地主！房间号 ${roomId}，点开链接直接上桌：${url}`;
+    const url = getInviteUrl(roomId);
+    const shareText = `快来一起斗地主！房间号 ${roomId}，打开链接登录账号直接上桌：${url}`;
     const copied = await copyTextSafe(shareText);
     if (copied) {
-      showToast('✅ 专属邀请链接已复制，快去粘贴发给朋友吧！');
+      showToast('✅ 专属邀请链接已复制，快发给朋友吧！');
     } else {
       window.prompt('请手动复制下方邀请链接发给好友：', url);
     }
@@ -394,9 +384,8 @@ function initTableControls() {
   $('btn-copy-link-top').addEventListener('click', handleCopyInvite);
   $('btn-copy-invite-main').addEventListener('click', handleCopyInvite);
 
-  // 退出房间
   $('btn-leave-room').addEventListener('click', () => {
-    socket.emit('leave_room', { token: state.token }, (res) => {
+    socket.emit('leave_room', { authToken: state.authToken }, (res) => {
       if (res?.error) {
         showToast(res.error);
         return;
@@ -405,31 +394,54 @@ function initTableControls() {
       state.selectedCardIds.clear();
       syncUrlRoomParam(null);
       $('settlement-modal').classList.add('hidden');
+      refreshLobbyUserProfile();
       switchView('lobby');
     });
   });
 
-  // 准备 / 取消准备
   $('btn-ready-toggle').addEventListener('click', () => {
     sound.unlock();
     sound.playSelectTick();
-    socket.emit('toggle_ready', { token: state.token }, (res) => {
+    socket.emit('toggle_ready', { authToken: state.authToken }, (res) => {
       if (res?.error) showToast(res.error);
     });
   });
 
-  // 托管开关
+  // 机器人自查调试按钮
+  $('btn-add-bot')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playSelectTick();
+    socket.emit('add_bot', { authToken: state.authToken }, (res) => {
+      if (res?.error) showToast(res.error);
+    });
+  });
+
+  $('btn-fill-bots')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playSelectTick();
+    socket.emit('fill_bots', { authToken: state.authToken }, (res) => {
+      if (res?.error) showToast(res.error);
+    });
+  });
+
+  $('btn-remove-bots')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playSelectTick();
+    socket.emit('remove_bots', { authToken: state.authToken }, (res) => {
+      if (res?.error) showToast(res.error);
+    });
+  });
+
   $('btn-toggle-hosted').addEventListener('click', () => {
-    socket.emit('toggle_hosted', { token: state.token }, (res) => {
+    socket.emit('toggle_hosted', { authToken: state.authToken }, (res) => {
       if (res?.error) showToast(res.error);
     });
   });
 
   $('btn-cancel-hosted').addEventListener('click', () => {
-    socket.emit('toggle_hosted', { token: state.token, hosted: false });
+    socket.emit('toggle_hosted', { authToken: state.authToken, hosted: false });
   });
 
-  // 结算弹窗按钮
   $('btn-peek-table').addEventListener('click', () => {
     state.peekingTable = true;
     $('settlement-modal').classList.add('hidden');
@@ -438,9 +450,13 @@ function initTableControls() {
 
   $('btn-play-again').addEventListener('click', () => {
     sound.unlock();
+    if (state.roomState?.seriesComplete) {
+      $('btn-leave-room').click();
+      return;
+    }
     state.peekingTable = false;
     $('settlement-modal').classList.add('hidden');
-    socket.emit('toggle_ready', { token: state.token }, (res) => {
+    socket.emit('toggle_ready', { authToken: state.authToken }, (res) => {
       if (res?.error) showToast(res.error);
     });
   });
@@ -449,9 +465,16 @@ function initTableControls() {
   initSocialControls();
 }
 
-/**
- * 支持点击单选 + 按住鼠标/手指滑动批量选牌（原汁原味还原 JJ 斗地主顺滑操作）
- */
+function refreshLobbyUserProfile() {
+  if (!state.authToken) return;
+  socket.emit('get_match_history', { authToken: state.authToken }, (res) => {
+    if (res?.ok && res.user) {
+      state.user = res.user;
+      renderUserProfileCard(state.user);
+    }
+  });
+}
+
 function initSlideCardSelection() {
   const container = $('my-hand-cards');
   let dragging = false;
@@ -559,14 +582,14 @@ function updateSelectionPreviewPill() {
 function renderQuickVoices(voices) {
   const list = $('quick-voice-list');
   list.innerHTML = '';
-  (voices || DEFAULT_VOICES).forEach((v) => {
+  (voices || QUICK_VOICES).forEach((v) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'voice-item-btn';
     btn.textContent = `🔊 ${v.text}`;
     btn.addEventListener('click', () => {
       sound.unlock();
-      socket.emit('quick_voice', { token: state.token, voiceId: v.id }, (res) => {
+      socket.emit('quick_voice', { authToken: state.authToken, voiceId: v.id }, (res) => {
         if (res?.error) showToast(res.error);
       });
       $('voice-drawer').classList.add('hidden');
@@ -576,7 +599,7 @@ function renderQuickVoices(voices) {
 }
 
 function initSocialControls() {
-  renderQuickVoices(DEFAULT_VOICES);
+  renderQuickVoices(QUICK_VOICES);
 
   const emojiGrid = $('emoji-grid');
   EMOJIS.forEach((em) => {
@@ -586,13 +609,12 @@ function initSocialControls() {
     btn.textContent = em;
     btn.addEventListener('click', () => {
       sound.unlock();
-      socket.emit('send_emoji', { token: state.token, emoji: em });
+      socket.emit('send_emoji', { authToken: state.authToken, emoji: em });
       $('voice-drawer').classList.add('hidden');
     });
     emojiGrid.appendChild(btn);
   });
 
-  // 快捷语音 / 表情抽屉切换
   $('btn-open-voice').addEventListener('click', () => {
     $('chat-drawer').classList.add('hidden');
     state.chatOpen = false;
@@ -613,7 +635,6 @@ function initSocialControls() {
     });
   });
 
-  // 实时聊天抽屉
   $('btn-open-chat').addEventListener('click', () => {
     $('voice-drawer').classList.add('hidden');
     const hidden = $('chat-drawer').classList.toggle('hidden');
@@ -637,13 +658,12 @@ function initSocialControls() {
     const input = $('chat-input');
     const text = input.value.trim();
     if (!text) return;
-    socket.emit('chat_message', { token: state.token, text }, (res) => {
+    socket.emit('chat_message', { authToken: state.authToken, text }, (res) => {
       if (res?.error) showToast(res.error);
     });
     input.value = '';
   });
 
-  // 点击左右玩家头像弹出“扔互动道具”菜单
   ['seat-left', 'seat-right'].forEach((panelId) => {
     const avatarEl = $(panelId).querySelector('.avatar-circle');
     avatarEl.addEventListener('click', (e) => {
@@ -672,7 +692,7 @@ function initSocialControls() {
       sound.unlock();
       if (state.propTargetSeat === null) return;
       socket.emit('throw_prop', {
-        token: state.token,
+        authToken: state.authToken,
         targetSeat: state.propTargetSeat,
         propId: btn.dataset.prop,
       });
@@ -758,9 +778,17 @@ function renderRoomState(rs) {
   switchView('game');
   syncUrlRoomParam(rs.roomId);
 
-  // 顶部栏
+  // 顶部栏：模式、局数、封顶、叫分与个人倍数
+  const cfg = rs.roomConfig || {};
+  const bidModeText = cfg.bidMode === 'rob' ? '叫抢制' : '叫分制';
+  const roundText = cfg.maxRounds > 0 ? `第${Math.max(1, rs.roundNumber || 1)}/${cfg.maxRounds}局` : `第${Math.max(1, rs.roundNumber || 1)}局`;
+  const capText = cfg.maxScore > 0 ? `${cfg.maxScore}分封顶` : '不封顶';
   $('hud-room-id').textContent = rs.roomId;
-  $('hud-base-score').textContent = String(rs.baseScore);
+  $('hud-mode-badge').textContent = `${bidModeText} · ${roundText}`;
+  $('arena-watermark').textContent = `欢乐竞技斗地主 · ${bidModeText} · ${capText}`;
+
+  const shownBid = rs.game?.bidScore || rs.game?.highestBid || 0;
+  $('hud-bid-score').textContent = shownBid > 0 ? `${shownBid}分` : '待定';
 
   const displayMult = rs.game ? rs.game.myPersonalMultiplier : 1;
   const multEl = $('hud-multiplier');
@@ -790,8 +818,15 @@ function renderRoomState(rs) {
     bottomBox.appendChild(mc);
   });
 
-  // 托管按钮
+  // 同步我的账号最新累计分
   const me = rs.seats[rs.mySeat];
+  if (me && state.user) {
+    state.user.score = me.score;
+    state.user.winCount = me.winCount;
+    state.user.loseCount = me.loseCount;
+    state.user.gamesPlayed = me.winCount + me.loseCount;
+  }
+
   $('btn-toggle-hosted').classList.toggle('hidden', rs.phase !== 'PLAYING');
   $('btn-toggle-hosted').classList.toggle('active', Boolean(me?.hosted));
   $('hosted-banner').classList.toggle('hidden', !(rs.phase === 'PLAYING' && me?.hosted));
@@ -806,6 +841,13 @@ function renderRoomState(rs) {
     const readyBtn = $('btn-ready-toggle');
     readyBtn.textContent = me?.ready ? '✅ 已准备（点击取消）' : '✋ 准备开局';
     readyBtn.className = me?.ready ? 'btn-crimson btn-lg' : 'btn-gold btn-lg';
+
+    const hasEmptySeat = rs.seats.some((s) => s === null);
+    const hasBots = rs.seats.some((s) => s && s.isBot);
+    $('btn-add-bot')?.classList.toggle('hidden', !hasEmptySeat);
+    $('btn-fill-bots')?.classList.toggle('hidden', !hasEmptySeat);
+    $('btn-remove-bots')?.classList.toggle('hidden', !hasBots);
+
     $('settlement-modal').classList.add('hidden');
     state.peekingTable = false;
   }
@@ -823,22 +865,15 @@ function renderRoomState(rs) {
   }
   sound.setTenseMode(someoneDanger);
 
-  // 渲染我的手牌（仅当手牌集合变化或新阶段时重绘，保留用户正在挑的牌）
   renderMyHand(rs, prevHandIds);
-
-  // 渲染我的操作按钮栏
   renderActionBar();
-
-  // 更新倒计时闹钟
   startTurnCountdown(rs.deadline);
 
-  // 初次同步聊天历史
   if (prevChatLen === 0 && rs.chatHistory?.length > 0) {
     $('chat-messages').innerHTML = '';
     rs.chatHistory.forEach((m) => appendChatMessage(m, true));
   }
 
-  // 结算弹窗（若处于结算且未点击“查看桌面摊牌”）
   if (rs.phase === 'SETTLEMENT' && rs.game?.settlement && !state.peekingTable) {
     renderSettlementModal(rs.game.settlement, rs.mySeat);
   }
@@ -859,7 +894,7 @@ function renderSeatPanel(pos, player, rs) {
     hat.classList.add('hidden');
     avatar.textContent = '❔';
     nameEl.textContent = '等待好友...';
-    coinsEl.textContent = '🪙 --';
+    coinsEl.textContent = '🏆 --';
     tagsEl.innerHTML = '';
     remainBox?.classList.add('hidden');
     return;
@@ -872,9 +907,8 @@ function renderSeatPanel(pos, player, rs) {
 
   avatar.textContent = player.avatar;
   nameEl.textContent = player.nickname;
-  coinsEl.textContent = `🪙 ${player.coins.toLocaleString()}`;
+  coinsEl.textContent = `🏆 ${formatScoreSigned(player.score)} 分`;
 
-  // 地主 / 农民身份帽徽
   if (rs.game && rs.game.landlordSeat !== null) {
     hat.classList.remove('hidden', 'landlord', 'farmer');
     if (player.isLandlord) {
@@ -888,15 +922,20 @@ function renderSeatPanel(pos, player, rs) {
     hat.classList.add('hidden');
   }
 
-  // 状态小标签
   const tags = [];
   if ((rs.phase === 'WAITING' || rs.phase === 'SETTLEMENT') && player.ready) {
     tags.push(`<span class="p-tag ready">已准备</span>`);
+  }
+  if (player.isLandlord && rs.game?.bidScore > 0) {
+    tags.push(`<span class="p-tag double">叫 ${rs.game.bidScore} 分</span>`);
   }
   if (player.doubleFactor === 2) {
     tags.push(`<span class="p-tag double">加倍 ×2</span>`);
   } else if (player.doubleFactor === 4) {
     tags.push(`<span class="p-tag super">超级加倍 ×4</span>`);
+  }
+  if (player.isBot) {
+    tags.push(`<span class="p-tag bot">机器人</span>`);
   }
   if (!player.online) {
     tags.push(`<span class="p-tag offline">离线</span>`);
@@ -905,7 +944,6 @@ function renderSeatPanel(pos, player, rs) {
   }
   tagsEl.innerHTML = tags.join('');
 
-  // 对手剩余手牌计数与警报灯
   if (remainBox) {
     const showCount = rs.phase === 'BIDDING' || rs.phase === 'DOUBLING' || rs.phase === 'PLAYING';
     remainBox.classList.toggle('hidden', !showCount);
@@ -927,7 +965,6 @@ function renderTableZone(pos, player, rs) {
   zone.innerHTML = '';
   if (!player || !rs.game) return;
 
-  // 结算阶段：展示其他玩家手里没出完的余牌（摊牌）！
   if (rs.phase === 'SETTLEMENT' && pos !== 'bottom' && player.revealedCards?.length > 0) {
     const row = document.createElement('div');
     row.className = 'played-cards-row';
@@ -956,7 +993,7 @@ function renderTableZone(pos, player, rs) {
     zone.appendChild(row);
   } else if (act.label) {
     const tag = document.createElement('div');
-    const isMuted = act.kind === 'pass' || act.label === '不叫' || act.label === '不抢' || act.label === '不加倍';
+    const isMuted = act.kind === 'pass' || act.label === '不叫' || act.label === '不加倍';
     tag.className = `action-call-tag${isMuted ? ' muted' : ''}`;
     tag.textContent = act.label;
     zone.appendChild(tag);
@@ -974,16 +1011,13 @@ function renderMyHand(rs, prevHandIds) {
     return;
   }
 
-  // 过滤掉已打出的选中牌
   const currentIdSet = new Set(myCards.map((c) => c.id));
   for (const selId of [...state.selectedCardIds]) {
     if (!currentIdSet.has(selId)) state.selectedCardIds.delete(selId);
   }
 
-  // 判断手牌列表是否和上一次完全一致，一致则仅同步选中样式避免打断拖拽
   const sameCards =
     myCards.length === prevHandIds.size && myCards.every((c) => prevHandIds.has(c.id));
-
   const existingDomCount = container.querySelectorAll('.poker-card').length;
   if (sameCards && existingDomCount === myCards.length) {
     container.querySelectorAll('.poker-card').forEach((el) => {
@@ -994,7 +1028,6 @@ function renderMyHand(rs, prevHandIds) {
     return;
   }
 
-  // 重新渲染手牌，新摸到的 3 张地主底牌加底牌角标提示
   container.innerHTML = '';
   const isMeLandlord = rs.game?.landlordSeat === rs.mySeat;
   const bottomIdSet = new Set(rs.game?.bottomCardIds || []);
@@ -1027,12 +1060,12 @@ function renderActionBar() {
   const mySeat = rs.mySeat;
   const me = rs.seats[mySeat];
 
-  // 1. 结算查看桌面模式：展示“返回战绩榜”与“再来一局”
+  // 1. 结算查看桌面摊牌时
   if (rs.phase === 'SETTLEMENT') {
     if (state.peekingTable) {
       const btnScore = document.createElement('button');
       btnScore.className = 'btn-blue';
-      btnScore.textContent = '📊 查看结算榜';
+      btnScore.textContent = '📊 查看本局战绩';
       btnScore.onclick = () => {
         state.peekingTable = false;
         renderSettlementModal(g.settlement, mySeat);
@@ -1041,78 +1074,132 @@ function renderActionBar() {
       const btnNext = document.createElement('button');
       btnNext.className = me?.ready ? 'btn-crimson' : 'btn-gold';
       btnNext.textContent = me?.ready ? '✅ 已准备下一局' : '🔥 再来一局';
-      btnNext.onclick = () => socket.emit('toggle_ready', { token: state.token });
+      btnNext.onclick = () => socket.emit('toggle_ready', { authToken: state.authToken });
 
       bar.append(btnScore, btnNext);
     }
     return;
   }
 
-  // 2. 叫地主 / 抢地主阶段
+  // 2. 叫地主阶段：支持 叫分制(1/2/3分) 与 叫抢制(叫地主/抢地主×2)
   if (rs.phase === 'BIDDING' && g.currentTurn === mySeat) {
+    if (g.bidMode === 'rob') {
+      const submitRob = (want) => {
+        sound.unlock();
+        socket.emit('bid_rob', { authToken: state.authToken, want }, (res) => {
+          if (res?.error) showToast(res.error);
+        });
+      };
+
+      const passBtn = document.createElement('button');
+      passBtn.type = 'button';
+      passBtn.className = 'btn-blue';
+      passBtn.textContent = g.isCallingPhase ? '不叫' : '不抢';
+      passBtn.onclick = () => submitRob(false);
+
+      const callBtn = document.createElement('button');
+      callBtn.type = 'button';
+      callBtn.className = 'btn-gold';
+      callBtn.textContent = g.isCallingPhase ? '🎩 叫地主' : '🔥 抢地主 ×2';
+      callBtn.onclick = () => submitRob(true);
+
+      bar.append(passBtn, callBtn);
+      return;
+    }
+
+    const submitBid = (score) => {
+      sound.unlock();
+      socket.emit('bid_score', { authToken: state.authToken, score }, (res) => {
+        if (res?.error) showToast(res.error);
+      });
+    };
+
     const passBtn = document.createElement('button');
-    passBtn.className = 'btn-blue';
-    passBtn.textContent = g.isCallingPhase ? '不叫' : '不抢';
-    passBtn.onclick = () => {
-      sound.unlock();
-      socket.emit('bid_action', { token: state.token, want: false }, (res) => {
-        if (res?.error) showToast(res.error);
-      });
-    };
+    passBtn.type = 'button';
+    passBtn.className = 'btn-ghost';
+    passBtn.textContent = '不叫';
+    passBtn.onclick = () => submitBid(0);
+    bar.appendChild(passBtn);
 
-    const callBtn = document.createElement('button');
-    callBtn.className = 'btn-gold';
-    callBtn.textContent = g.isCallingPhase ? '🎩 叫地主' : '🔥 抢地主 ×2';
-    callBtn.onclick = () => {
-      sound.unlock();
-      socket.emit('bid_action', { token: state.token, want: true }, (res) => {
-        if (res?.error) showToast(res.error);
-      });
-    };
-
-    bar.append(passBtn, callBtn);
+    BID_SCORES.forEach((sc) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = sc === 3 ? 'btn-crimson' : sc === 2 ? 'btn-gold' : 'btn-blue';
+      btn.textContent = `${sc} 分`;
+      btn.disabled = sc <= (g.highestBid || 0);
+      btn.onclick = () => submitBid(sc);
+      bar.appendChild(btn);
+    });
     return;
   }
 
   // 3. 加倍阶段
   if (rs.phase === 'DOUBLING' && !me?.doubleDecided) {
     const btnNo = document.createElement('button');
+    btnNo.type = 'button';
     btnNo.className = 'btn-blue';
     btnNo.textContent = '不加倍';
-    btnNo.onclick = () => socket.emit('double_action', { token: state.token, factor: 1 });
+    btnNo.onclick = () => {
+      sound.unlock();
+      socket.emit('double_action', { authToken: state.authToken, factor: 1 }, (res) => {
+        if (res?.error) showToast(res.error);
+      });
+    };
 
     const btnDbl = document.createElement('button');
+    btnDbl.type = 'button';
     btnDbl.className = 'btn-gold';
     btnDbl.textContent = '⚡ 加倍 ×2';
-    btnDbl.onclick = () => socket.emit('double_action', { token: state.token, factor: 2 });
+    btnDbl.onclick = () => {
+      sound.unlock();
+      socket.emit('double_action', { authToken: state.authToken, factor: 2 }, (res) => {
+        if (res?.error) showToast(res.error);
+      });
+    };
 
     const btnSuper = document.createElement('button');
+    btnSuper.type = 'button';
     btnSuper.className = 'btn-crimson';
     btnSuper.textContent = '🔥 超级加倍 ×4';
-    btnSuper.onclick = () => socket.emit('double_action', { token: state.token, factor: 4 });
+    btnSuper.onclick = () => {
+      sound.unlock();
+      socket.emit('double_action', { authToken: state.authToken, factor: 4 }, (res) => {
+        if (res?.error) showToast(res.error);
+      });
+    };
 
     bar.append(btnNo, btnDbl, btnSuper);
     return;
   }
 
-  // 4. 出牌阶段（轮到我）
+  // 4. 出牌阶段
   if (rs.phase === 'PLAYING' && g.currentTurn === mySeat) {
     const targetHand = g.mustLead ? null : g.lastPlay?.handInfo || null;
     const hints = findHintHands(g.myCards, targetHand);
     state.hintList = hints;
 
-    // 若跟牌且完全没有能大过上家的牌：显示贴心提示 + 醒目“要不起”
     if (!g.mustLead && hints.length === 0) {
       const tip = document.createElement('span');
       tip.className = 'no-beat-tip';
       tip.textContent = '没有大过上家的牌';
 
       const btnCannot = document.createElement('button');
+      btnCannot.type = 'button';
       btnCannot.className = 'btn-gold';
       btnCannot.textContent = '要不起';
       btnCannot.onclick = () => {
+        sound.unlock();
+        sound.playSelectTick();
+        btnCannot.disabled = true;
         state.selectedCardIds.clear();
-        socket.emit('pass_turn', { token: state.token });
+        syncHandSelectionDom();
+        updateSelectionPreviewPill();
+        socket.emit('pass_turn', { authToken: state.authToken }, (res) => {
+          if (res?.error) {
+            btnCannot.disabled = false;
+            showToast(res.error);
+          }
+        });
       };
 
       bar.append(tip, btnCannot);
@@ -1126,7 +1213,7 @@ function renderActionBar() {
       btnPass.onclick = () => {
         state.selectedCardIds.clear();
         syncHandSelectionDom();
-        socket.emit('pass_turn', { token: state.token }, (res) => {
+        socket.emit('pass_turn', { authToken: state.authToken }, (res) => {
           if (res?.error) showToast(res.error);
         });
       };
@@ -1166,7 +1253,7 @@ function renderActionBar() {
         return;
       }
       const ids = [...state.selectedCardIds];
-      socket.emit('play_cards', { token: state.token, cardIds: ids }, (res) => {
+      socket.emit('play_cards', { authToken: state.authToken, cardIds: ids }, (res) => {
         if (res?.error) {
           showToast(res.error);
         } else {
@@ -1224,52 +1311,93 @@ function renderSettlementModal(settlement, mySeat) {
   const campText = settlement.landlordWon ? '地主大获全胜！' : '农民携手获胜！';
   titleEl.textContent = iWon ? `🏆 胜利 · ${campText}` : `💨 惜败 · ${campText}`;
 
-  const chips = [`底分 ${settlement.baseScore}`, `公共倍数 ×${settlement.commonMultiplier}`];
+  const chips = [
+    settlement.bidMode === 'rob' ? '叫抢制' : `叫分 ${settlement.bidScore} 分`,
+    `公共倍数 ×${settlement.eventMultiplier}`,
+  ];
+  if (settlement.maxRounds > 0) chips.push(`第 ${settlement.roundNumber}/${settlement.maxRounds} 局`);
   if (settlement.robCount > 0) chips.push(`抢地主 ×${2 ** settlement.robCount}`);
   if (settlement.bombCount > 0) chips.push(`炸弹 ×${2 ** settlement.bombCount}`);
   if (settlement.isSpring) chips.push('🌸 春天 ×2');
   if (settlement.isAntiSpring) chips.push('⚡ 反春 ×2');
+  if (settlement.capped) chips.push(`🔒 已按 ${settlement.maxScore} 分封顶`);
   tagsEl.innerHTML = chips.map((c) => `<span class="settle-chip">${c}</span>`).join('');
 
   tbody.innerHTML = '';
   settlement.details.forEach((d) => {
     const tr = document.createElement('tr');
     if (d.seat === mySeat) tr.className = 'me-row';
-    const dblLabel = d.doubleFactor === 4 ? '超级加倍 ×4' : d.doubleFactor === 2 ? '加倍 ×2' : '不加倍';
-    const deltaStr = d.delta >= 0 ? `+${d.delta.toLocaleString()}` : d.delta.toLocaleString();
-    const reliefHtml = d.reliefGranted ? `<div style="font-size:11px;color:#55efc4;">🎁 救济金 +5,000</div>` : '';
+    const dblLabel = d.doubleFactor === 4 ? '超级 ×4' : d.doubleFactor === 2 ? '加倍 ×2' : '不加倍';
+    const deltaStr = formatScoreSigned(d.delta);
+    const finalStr = formatScoreSigned(d.scoreAfter);
 
     tr.innerHTML = `
       <td>${escapeHtml(d.avatar)} ${escapeHtml(d.nickname)}</td>
       <td>${d.isLandlord ? '🎩 地主' : '🌾 农民'}</td>
       <td>${dblLabel}</td>
       <td>×${d.effectiveMultiplier}</td>
-      <td class="${d.delta >= 0 ? 'delta-pos' : 'delta-neg'}">${deltaStr}${reliefHtml}</td>
+      <td class="${d.delta >= 0 ? 'delta-pos' : 'delta-neg'}">${deltaStr}</td>
+      <td><strong>${finalStr}</strong></td>
     `;
     tbody.appendChild(tr);
   });
 
   const meReady = state.roomState?.seats[mySeat]?.ready;
-  $('btn-play-again').textContent = meReady ? '✅ 已准备（等待牌友）' : '🔥 再来一局';
+  if (settlement.seriesComplete) {
+    $('btn-play-again').textContent = `🏠 返回大厅（已打满 ${settlement.maxRounds} 局）`;
+  } else {
+    $('btn-play-again').textContent = meReady ? '✅ 已准备（等待牌友）' : '🔥 再来一局';
+  }
 
   modal.classList.remove('hidden');
 }
 
-/* ==================== Socket.IO 实时事件监听 ==================== */
+/* ==================== 账号恢复与 Socket.IO 实时事件 ==================== */
+
+function handleAuthSuccess(res) {
+  renderUserProfileCard(state.user);
+  if (res.rooms) renderLobbyRooms(res.rooms);
+
+  // 1. 如果该唯一账号本身就在某张牌桌上（断线/刷新重连），直接回牌桌
+  if (res.inRoom) {
+    state.pendingInviteRoom = '';
+    $('invite-banner').classList.add('hidden');
+    switchView('game');
+    return;
+  }
+
+  // 2. 如果是从好友邀请链接 (?room=XXXXXX) 点进来的，登录/注册后自动入座该房间！
+  if (state.pendingInviteRoom) {
+    joinRoomById(state.pendingInviteRoom);
+  }
+}
 
 socket.on('connect', () => {
-  socket.emit(
-    'init_session',
-    { token: state.token, nickname: state.nickname, avatar: state.avatar },
-    (res) => {
-      if (res?.quickVoices) renderQuickVoices(res.quickVoices);
-      if (res?.inRoom) {
-        switchView('game');
-        return;
-      }
+  socket.emit('init_session', { authToken: state.authToken }, (res) => {
+    if (res?.lanIps?.length) state.lanIp = res.lanIps[0];
+    if (res?.modes?.length) {
+      state.modes = res.modes;
+      renderModeSelector();
+    }
+    if (res?.quickVoices) renderQuickVoices(res.quickVoices);
+
+    if (res?.authenticated && res.user) {
+      state.user = res.user;
+      handleAuthSuccess(res);
+    } else {
+      state.authToken = '';
+      state.user = null;
+      localStorage.removeItem('ddz_auth_token');
+      renderUserProfileCard(null);
       if (res?.rooms) renderLobbyRooms(res.rooms);
     }
-  );
+  });
+});
+
+socket.on('session_replaced', ({ text }) => {
+  showToast(text || '你的账号已在其他窗口登录连接');
+  state.roomState = null;
+  switchView('lobby');
 });
 
 socket.on('lobby_rooms', (rooms) => {
@@ -1297,7 +1425,7 @@ socket.on('game_event', (ev) => {
 
     case 'BID_ACTION':
       sound.playSelectTick();
-      sound.speak(ev.label, ev.want ? 1.12 : 0.96, 1.2);
+      sound.speak(ev.label, ev.score > 0 ? 1.12 : 0.96, 1.2);
       break;
 
     case 'LANDLORD_DECIDED':
@@ -1375,4 +1503,16 @@ window.addEventListener('DOMContentLoaded', () => {
   vfx.init();
   initLobbyUI();
   initTableControls();
+  initAuthAndRecordsUI({
+    socket,
+    state,
+    sound,
+    showToast,
+    onAuthenticated: handleAuthSuccess,
+    onLoggedOut: () => {
+      state.roomState = null;
+      renderUserProfileCard(null);
+      switchView('lobby');
+    },
+  });
 });
